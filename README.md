@@ -99,6 +99,7 @@ Each group can have one active vote. Its initiator or an administrator can use `
 - The host can never be acted on by any administrative command
 - Once added, a delegate enters a protected pool: **nobody** (including the host) can act on a delegate via `/mute` `/kick` `/ban`
 - A delegate cannot act on another delegate
+- Kicks and bans require the host QQ account to be the owner or an administrator in the affected group and the target to be a regular member. The plugin skips the action if either role is unknown. It checks again when a vote passes, in each alliance group, and when a blacklisted member joins. The host and delegates can still view the group blacklist with `/ban list`.
 - Unauthorized users sending commands → silently ignored, no message sent
 - Unknown commands → silently ignored, no message sent
 - Repeated `/on` `/off` → a notice that it is already enabled/disabled

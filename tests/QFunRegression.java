@@ -40,9 +40,15 @@ public class QFunRegression {
         public List<String> errors = new CopyOnWriteArrayList<>();
         public Map<String,List<Muted>> mutes = new ConcurrentHashMap<>();
         public boolean muteListUnavailable;
-        public Member accountInGroup;
+        public Map<String,String> roles = Collections.synchronizedMap(new HashMap<>());
+        public Set<String> failingRoleLookups = ConcurrentHashMap.newKeySet();
         public volatile BiConsumer<String,String> onUnmute;
-        public Object getMemberInfo(String group, String uin) { return OWNER.equals(uin) ? accountInGroup : null; }
+        public Object getMemberInfo(String group, String uin) {
+            String key = group + "/" + uin;
+            if (failingRoleLookups.contains(key)) throw new IllegalStateException("role lookup failed");
+            String role = roles.getOrDefault(key, OWNER.equals(uin) ? "ADMIN" : "MEMBER");
+            return role == null ? null : new Member(role);
+        }
         public List<?> getAllFriend() { return new LinkedList<>(); }
         public List<Muted> getProhibitList(String group) {
             if (muteListUnavailable) return null;
@@ -75,7 +81,7 @@ public class QFunRegression {
         interpreter.source(source);
         script = (This) interpreter.eval("this");
     }
-    Object call(String name, Object... args) throws Exception { return script.invokeMethod(name, args); }
+    Object call(String name, Object... args) throws Exception { return bsh.Primitive.unwrap(script.invokeMethod(name, args)); }
     void message(String group, String sender, String text, List<String> mentions, Map<String,String> labels) throws Exception {
         Msg m = new Msg();
         m.peerUin = group; m.userUin = sender; m.msg = text; m.atList = mentions; m.atMap = labels;
@@ -280,7 +286,7 @@ public class QFunRegression {
         command("/admin add " + DELEGATE);
 
         // On a permanently denied request, stop after the budget and report the observed state.
-        host.accountInGroup = new Member("MEMBER");
+        host.roles.put(A + "/" + OWNER, "MEMBER");
         host.onUnmute = (group, user) -> { throw new IllegalStateException("simulated refusal"); };
         host.muteListUnavailable = true;
         call("shutUpGroup", A, DELEGATE, 300L, OWNER);
@@ -294,7 +300,7 @@ public class QFunRegression {
                 && host.errors.get(0).contains("QQ 仍列为禁言") && host.errors.get(0).contains("MEMBER")
                 && host.errors.get(0).contains("simulated refusal"), "single diagnostic for confirmed failure");
         host.errors.clear();
-        host.accountInGroup = null;
+        host.roles.remove(A + "/" + OWNER);
         host.onUnmute = null;
 
         host.muteListUnavailable = true;
@@ -377,6 +383,108 @@ public class QFunRegression {
         check(banned(A, "922222"), "mute tracked separately per group");
     }
 
+    boolean hasVote(String group) throws Exception {
+        return (boolean) interpreter.eval("getGroupState(\"" + group + "\").vote != null");
+    }
+
+    void checkRemovalRoles() throws Exception {
+        String hostKey = A + "/" + OWNER, targetKey = A + "/" + TARGET;
+        for (String hostRole : Arrays.asList("MEMBER", null, "UNKNOWN_ADMIN")) {
+            host.roles.put(hostKey, hostRole);
+            command("/kick " + TARGET);
+            command("/ban " + TARGET);
+            command("/fban " + TARGET);
+            effects();
+            check(!banned(A, TARGET) && !(boolean) call("isFbanUser", TARGET), "blocked host wrote no ban");
+            post(A, DELEGATE, "/ban list");
+            check(last().contains("本群黑名单"), "delegate can list bans independently of native role");
+        }
+        host.roles.put(hostKey, "OWNER");
+        for (String targetRole : Arrays.asList("OWNER", "ADMIN", null, "FORMER_MEMBER")) {
+            host.roles.put(targetKey, targetRole);
+            command("/kick " + TARGET);
+            command("/ban " + TARGET);
+            command("/fban " + TARGET);
+            effects();
+            check(!banned(A, TARGET) && !(boolean) call("isFbanUser", TARGET), "protected or unknown target wrote no ban");
+        }
+        host.roles.put(targetKey, "ADMIN");
+        post(A, DELEGATE, "/kick " + TARGET + " " + OTHER);
+        effects("kick " + A + " " + OTHER + " false");
+        host.roles.remove(targetKey);
+        for (String key : List.of(hostKey, targetKey)) {
+            host.failingRoleLookups.add(key);
+            command("/ban " + TARGET);
+            check(last().contains("无法确认"), "failed role lookup explained in reply");
+            effects();
+            host.failingRoleLookups.remove(key);
+        }
+        post(A, MEMBER, "/kick " + OTHER);
+        effects();
+        host.roles.remove(hostKey);
+
+        command("/vote set count 2");
+        host.roles.put(targetKey, "OWNER");
+        command("/vote fban " + TARGET);
+        check(!hasVote(A) && last().contains("群主"), "protected target blocks proposal");
+        host.roles.remove(targetKey);
+        host.roles.put(hostKey, "MEMBER");
+        command("/vote kick " + TARGET);
+        check(!hasVote(A) && last().contains("管理权限"), "unprivileged host blocks proposal");
+        host.roles.remove(hostKey);
+        for (String action : List.of("kick", "ban", "fban")) {
+            post(A, MEMBER, "/vote " + action + " " + TARGET);
+            check(hasVote(A), "valid removal proposal: " + action);
+            if (action.equals("kick")) host.roles.put(hostKey, "MEMBER");
+            else host.roles.put(targetKey, action.equals("ban") ? "ADMIN" : null);
+            post(A, DELEGATE, "/yes");
+            check(!hasVote(A) && last().contains("投票执行失败"), "rechecked roles when vote passed: " + action);
+            effects();
+            check(!banned(A, TARGET) && !(boolean) call("isFbanUser", TARGET), "failed vote wrote no ban");
+            host.roles.remove(hostKey);
+            host.roles.remove(targetKey);
+        }
+
+        String onJoin = "911003"; // blacklisted in checkMuteEvents
+        host.roles.put(A + "/" + onJoin, "ADMIN");
+        call("joinGroup", A, onJoin);
+        effects();
+        check(host.errors.size() == 1 && host.errors.get(0).contains(onJoin) && host.errors.get(0).contains("管理员"),
+                "local blacklist enforces current QQ role on join");
+        host.errors.clear();
+        host.roles.remove(A + "/" + onJoin);
+
+        String noHostRole = "800004", noTargetInfo = "800005", allowed = "800006";
+        for (String group : List.of(noHostRole, noTargetInfo, allowed)) {
+            post(group, OWNER, "/on");
+            post(group, OWNER, "/alliance add");
+        }
+        host.roles.put(B + "/" + TARGET, "ADMIN");
+        host.roles.put(noHostRole + "/" + OWNER, "MEMBER");
+        host.roles.put(noTargetInfo + "/" + TARGET, null);
+        command("/fban " + TARGET + " 联盟群身份测试");
+        String lastKick = "kick " + allowed + " " + TARGET + " true";
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        while (!host.calls.contains(lastKick) && System.nanoTime() < deadline) Thread.sleep(20);
+        effects("kick " + A + " " + TARGET + " true", lastKick);
+        check((boolean) call("isFbanUser", TARGET), "allowed origin saved alliance ban");
+        for (String group : List.of(B, noHostRole, noTargetInfo))
+            check(host.errors.stream().anyMatch(line -> line.contains("群=" + group) && line.contains(TARGET)),
+                    "skipped alliance destination: " + group);
+        check(host.errors.size() == 3, "only blocked alliance destinations logged");
+        host.errors.clear();
+        call("joinGroup", B, TARGET);
+        call("joinGroup", allowed, TARGET);
+        effects(lastKick);
+        check(host.errors.size() == 1 && host.errors.get(0).contains("群=" + B)
+                && host.errors.get(0).contains("管理员"), "alliance ban enforces current QQ role on join");
+        host.errors.clear();
+        command("/unfban " + TARGET);
+        host.roles.remove(B + "/" + TARGET);
+        host.roles.remove(noHostRole + "/" + OWNER);
+        host.roles.remove(noTargetInfo + "/" + TARGET);
+    }
+
     void checkVotes() throws Exception {
         command("/vote set count 3");
         command("/vote set timeout 10");
@@ -444,6 +552,7 @@ public class QFunRegression {
             tests.checkMuteEvents();
             tests.checkDelegateUnmute();
             tests.checkGroupIsolation();
+            tests.checkRemovalRoles();
             tests.checkVotes();
             tests.check(tests.host.errors.isEmpty(), "unexpected host errors");
             System.out.println(tests.checks + " QFun regression checks passed");

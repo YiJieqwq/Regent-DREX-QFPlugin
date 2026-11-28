@@ -123,6 +123,31 @@ public boolean canOperate(String groupId, String operator, String target) {
     return false;
 }
 
+public String getMemberRole(String groupId, String uin) {
+    try {
+        Object member = getMemberInfo(groupId, uin);
+        if (member != null && member.role != null) return member.role.toString().trim().toUpperCase(Locale.ROOT);
+    } catch (Exception e) { }
+    return null;
+}
+
+public String removalBlockReason(String groupId, String target) {
+    String hostRole = getMemberRole(groupId, myUin);
+    if ("MEMBER".equals(hostRole)) return "宿主在本群没有管理权限";
+    if (!"OWNER".equals(hostRole) && !"ADMIN".equals(hostRole)) return "无法确认宿主在本群的身份";
+    String targetRole = getMemberRole(groupId, target);
+    if ("MEMBER".equals(targetRole)) return null;
+    if ("OWNER".equals(targetRole)) return target + " 是本群群主，受保护";
+    if ("ADMIN".equals(targetRole)) return target + " 是本群管理员，受保护";
+    return "无法确认成员 " + target + " 在本群的身份";
+}
+
+public void removeGroupMember(String groupId, String target, boolean blacklist) {
+    String reason = removalBlockReason(groupId, target);
+    if (reason != null) throw new IllegalStateException(reason);
+    kickGroup(groupId, target, blacklist);
+}
+
 // ==================== 群组设置 (key-value) ====================
 File getGroupConfigFile(String groupId) {
     File dir = new File(getConfigDir() + "/group_config");
@@ -243,11 +268,11 @@ public void applyAllianceBan(String origin, String target) {
                     synchronized (state) {
                         if (pluginStopped || !isSessionEnabled(groupId) || !isAllianceGroup(groupId)
                                 || isProtected(groupId, target, myUin) || !isFbanUser(target)) continue;
-                        kickGroup(groupId, target, true);
+                        removeGroupMember(groupId, target, true);
                     }
                     Thread.sleep(200);
                 } catch (InterruptedException e) { return; }
-                catch (Exception e) { log("allianceBanError: " + e); }
+                catch (Exception e) { log("联盟封禁未执行 群=" + groupId + " 成员=" + target + " " + e); }
             }
         }
     }).start();
@@ -679,7 +704,7 @@ Map commandHandlers = new HashMap();
                 }
                 
                 try {
-                    kickGroup(groupId, target, false);
+                    removeGroupMember(groupId, target, false);
                     String fb = "已踢出 " + getMemberDisplayName(groupId, target) + "(" + target + ")";
                     if (args.reason != null && !args.reason.isEmpty()) fb += " 理由: " + args.reason;
                     fb += " 执行人:[atUin=" + operatorUin + "]";
@@ -732,7 +757,7 @@ Map commandHandlers = new HashMap();
                 }
                 
                 try {
-                    kickGroup(groupId, target, true);
+                    removeGroupMember(groupId, target, true);
                     appendLine(getBanFile(groupId), target);
                     String fb = "踢黑成功! 用户: " + getMemberDisplayName(groupId, target) + "(" + target + ")";
                     if (args.reason != null && !args.reason.isEmpty()) fb += " 理由: " + args.reason;
@@ -859,7 +884,7 @@ Map commandHandlers = new HashMap();
             
             // 踢出当前群
             try {
-                kickGroup(groupId, target, true);
+                removeGroupMember(groupId, target, true);
             } catch (Exception e) {
                 sendReplyFeedback(groupId, replyMsgId, "联盟封禁失败: " + e.getMessage());
                 return;
@@ -1133,6 +1158,14 @@ public void handleVote(String groupId, String operatorUin, CommandArgs args, lon
         sendReplyFeedback(groupId, replyMsgId, "本群已有投票进行中，请先结束或取消当前投票"); return;
     }
 
+    if (!"mute".equals(type)) {
+        String reason = removalBlockReason(groupId, target);
+        if (reason != null) {
+            sendReplyFeedback(groupId, replyMsgId, "投票失败: " + reason);
+            return;
+        }
+    }
+
     final VoteSession v = new VoteSession();
     v.groupId = groupId;
     v.type = type;
@@ -1195,16 +1228,16 @@ public void executeVoteAction(VoteSession v, String groupId) {
             fb = "禁言成功! 用户: " + v.targetName + "(" + v.targetUin + ") 时长: " + v.timeStr;
             if (v.reason != null && !v.reason.isEmpty()) fb += " 理由: " + v.reason;
         } else if ("kick".equals(v.type)) {
-            kickGroup(groupId, v.targetUin, false);
+            removeGroupMember(groupId, v.targetUin, false);
             fb = "已踢出 " + v.targetName + "(" + v.targetUin + ")";
             if (v.reason != null && !v.reason.isEmpty()) fb += " 理由: " + v.reason;
         } else if ("ban".equals(v.type)) {
-            kickGroup(groupId, v.targetUin, true);
+            removeGroupMember(groupId, v.targetUin, true);
             appendLine(getBanFile(groupId), v.targetUin);
             fb = "踢黑成功! 用户: " + v.targetName + "(" + v.targetUin + ")";
             if (v.reason != null && !v.reason.isEmpty()) fb += " 理由: " + v.reason;
         } else if ("fban".equals(v.type)) {
-            kickGroup(groupId, v.targetUin, true);
+            removeGroupMember(groupId, v.targetUin, true);
             addFbanUser(v.targetUin, v.reason);
             
             applyAllianceBan(groupId, v.targetUin);
@@ -1397,9 +1430,9 @@ public void joinGroup(String groupId, String userUin) {
             if (isProtected(groupId, userUin, myUin)) return;
             boolean leaveBan = isEnabled(groupId, "autoban") && containsLine(getBanFile(groupId), userUin);
             if (leaveBan || (isAllianceGroup(groupId) && isFbanUser(userUin))) {
-                kickGroup(groupId, userUin, true);
+                removeGroupMember(groupId, userUin, true);
             }
-        } catch (Exception e) { log("joinGroupError: " + e); }
+        } catch (Exception e) { log("入群处理失败 群=" + groupId + " 成员=" + userUin + " " + e); }
     }
 }
 
