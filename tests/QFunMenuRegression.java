@@ -115,6 +115,7 @@ public class QFunMenuRegression extends QFunRegression {
 
     void checkMenu() throws Exception {
         check(host.floatingMenus.containsKey("群管菜单") && host.messageMenus.containsKey("管理此成员"), "registered QFun menus");
+        check(host.messageMenuTypes.get("管理此成员").length == 0, "long-press menu registered for all message types");
         call(host.floatingMenus.get("群管菜单"), 1, A, "私聊");
         check(device.notices.get(0).contains("群聊"), "private chat rejected");
         Msg invalid = new Msg(); invalid.peerUin = A; invalid.userUin = "0";

@@ -1937,7 +1937,7 @@ public void unLoadPlugin() {
 
 {
     addItem("群管菜单", "openGroupMenu");
-    addMenuItem("管理此成员", "openMemberMenu", (int[]) null);
+    addMenuItem("管理此成员", "openMemberMenu", new int[0]);
     for (Object enabledGroup : readLines(getEnabledFile())) {
         String groupId = (String) enabledGroup;
         GroupState state = getGroupState(groupId);

@@ -39,8 +39,12 @@ public class QFunRegression {
         public List<String> replies = new CopyOnWriteArrayList<>();
         public List<String> errors = new CopyOnWriteArrayList<>();
         public Map<String,String> floatingMenus = new HashMap<>(), messageMenus = new HashMap<>();
+        public Map<String,int[]> messageMenuTypes = new HashMap<>();
         public void addItem(String name, String callback) { floatingMenus.put(name, callback); }
-        public void addMenuItem(String name, String callback, int[] types) { messageMenus.put(name, callback); }
+        public void addMenuItem(String name, String callback, int[] types) {
+            messageMenuTypes.put(name, Arrays.copyOf(types, types.length));
+            messageMenus.put(name, callback);
+        }
         public Map<String,List<Muted>> mutes = new ConcurrentHashMap<>();
         public boolean muteListUnavailable;
         public Map<String,String> roles = Collections.synchronizedMap(new HashMap<>());
