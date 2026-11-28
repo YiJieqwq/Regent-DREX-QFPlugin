@@ -20,7 +20,7 @@ Each action reply includes a blue, clickable mention.
 
 ### Group menu
 
-Select **群管菜单** in QFun’s floating menu in a group chat. The dialog shows the group name and number. Each checkbox immediately saves a feature setting for that group. Select **名单与投票** to view current mutes, the group blacklist, the global delegate list, or the current vote.
+Select **群管菜单** in QFun’s floating menu in a group chat. The menu follows Android’s light or dark mode and shows the group name, number, and moderation status. Tap a feature row or slide its switch to save the setting for that group. Select **名单与投票** below the switches to view current mutes, the group blacklist, the global delegate list, or the current vote.
 
 Long-press a group message and select **管理此成员** to mute its sender for a preset duration, unmute them, kick them, or kick and blacklist them. The confirmation for removal shows the group and QQ account numbers. Menu actions use the host account’s permissions and display results on the local device.
 

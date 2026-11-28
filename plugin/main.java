@@ -11,6 +11,13 @@ import java.util.regex.*;
 import java.util.concurrent.*;
 import android.app.*;
 import android.content.*;
+import android.content.res.*;
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.text.*;
+import android.text.style.*;
+import android.view.*;
+import android.widget.*;
 import java.net.*;
 import org.json.*;
 
@@ -1634,6 +1641,7 @@ public void handleVoteSet(String groupId, String operatorUin, String text, Comma
 
 String[] groupFeatureKeys = {"muteonat", "autoban", "selftitle", "unmutedelegate", "vote"};
 String[] groupFeatureNames = {"艾特禁言", "禁言期间退群拉黑", "自助头衔", "自动解禁代管", "投票功能"};
+String[] groupFeatureHints = {"成员 @ 宿主时自动禁言", "仅在成员个人禁言期间退群时生效", "成员发送「我要头衔…」设置头衔", "代管被禁言时自动尝试解禁", "关闭时会取消本群正在进行的投票"};
 
 // ==================== /toggle 特殊处理（因为 atList 可能吃掉 feature 名） ====================
 public void handleToggle(String groupId, String operatorUin, String text, CommandReply reply) {
@@ -1684,17 +1692,10 @@ public void handleToggle(String groupId, String operatorUin, String text, Comman
 }
 
 // ==================== QFun 本机菜单 ====================
-class GroupMenu {
-    String groupId;
-    String groupLabel;
-    String target;
-    Object activity;
-    Object dialog;
-}
-
 class MenuPage {
     String title;
     String message;
+    String status;
     Map choices = new LinkedHashMap();  // 操作 -> 显示文字，按菜单顺序排列
     Set enabledFeatures;                // 仅开关页使用，空集合表示全部关闭
     String positiveLabel;
@@ -1704,6 +1705,19 @@ class MenuPage {
     String neutralLabel;
     String neutralAction;
     String notice;
+}
+
+class GroupMenu {
+    String groupId;
+    String groupLabel;
+    String target;
+    Object activity;
+    Object dialog;
+    MenuPage page;
+    boolean loading;
+    boolean binding;
+    int pendingSwitches;
+    boolean closeWhenSaved;
 }
 
 ExecutorService menuWorker = Executors.newFixedThreadPool(1);
@@ -1780,7 +1794,7 @@ public void loadMenuPage(GroupMenu menu, String action) {
                         page = buildMenuPage(menu, action);
                     }
                     menu.activity.runOnUiThread(new Runnable() {
-                        public void run() { showMenuPage(menu, page); }
+                        public void run() { showMenuPage(menu, page, action.startsWith("/toggle ")); }
                     });
                 } catch (Exception e) {
                     log("读取群管菜单失败 群=" + menu.groupId + " " + e);
@@ -1805,7 +1819,7 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
             notice = result;
             action = target == null ? "home" : "member";
         } else {
-            page.title = (target == null ? "查询结果" : "成员管理结果") + "\n" + menu.groupLabel;
+            page.title = target == null ? "查询结果" : "成员管理结果";
             page.message = result;
             page.negativeLabel = "返回";
             page.back = target == null ? "lists" : "member";
@@ -1814,12 +1828,14 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
     }
     page.notice = notice;
     if (!isSessionEnabled(groupId)) {
-        page.title = "群管菜单\n" + menu.groupLabel;
-        page.message = "本群群管已停用";
+        page.title = "群管菜单";
+        page.status = "已停用";
+        page.message = "启用后，可调整本群功能，也可长按群消息管理成员。";
         page.positiveLabel = "启用群管";
         page.positiveAction = "/on";
     } else if ("home".equals(action)) {
-        page.title = "群管菜单\n" + menu.groupLabel;
+        page.title = "群管菜单";
+        page.status = "已启用";
         page.enabledFeatures = new HashSet();
         for (int i = 0; i < groupFeatureKeys.length; i++) {
             String key = groupFeatureKeys[i];
@@ -1832,7 +1848,7 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
         page.back = "disable";
         page.positiveLabel = "完成";
     } else if ("lists".equals(action)) {
-        page.title = "名单与投票\n" + menu.groupLabel;
+        page.title = "名单与投票";
         page.choices.put("/mute list", "禁言名单");
         page.choices.put("/ban list", "本群黑名单");
         page.choices.put("/admin list", "全局代管名单");
@@ -1841,20 +1857,20 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
         page.back = "home";
     } else if ("disable".equals(action)) {
         page.title = "停用本群群管";
-        page.message = menu.groupLabel + "\n停用后会取消本群正在进行的投票。";
+        page.message = "停用后会取消本群正在进行的投票。";
         page.positiveLabel = "停用";
         page.positiveAction = "/off";
         page.negativeLabel = "返回";
         page.back = "home";
     } else if ("member".equals(action)) {
         String name = getMemberDisplayName(groupId, target);
-        page.title = "管理 " + (target.equals(name) ? target : name + "（" + target + "）") + "\n" + menu.groupLabel;
+        page.title = "管理 " + (target.equals(name) ? target : name + "（" + target + "）");
         page.choices.put("duration", "禁言…");
         page.choices.put("/unmute " + target, "解除禁言");
         page.choices.put("kick", "踢出本群…");
         page.choices.put("ban", "踢出并拉黑…");
     } else if ("duration".equals(action)) {
-        page.title = "禁言时长 · " + target + "\n" + menu.groupLabel;
+        page.title = "禁言时长 · " + target;
         String mute = "/mute " + target + " ";
         page.choices.put(mute + "10m", "10 分钟");
         page.choices.put(mute + "1h", "1 小时");
@@ -1865,7 +1881,7 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
     } else if ("kick".equals(action) || "ban".equals(action)) {
         boolean ban = "ban".equals(action);
         page.title = ban ? "踢出并拉黑" : "踢出本群";
-        page.message = "成员 " + target + "\n" + menu.groupLabel
+        page.message = "成员 QQ  " + target
             + (ban ? "\n拉黑后，QQ 将拒绝该成员再次申请入群。" : "");
         page.positiveLabel = ban ? "踢出并拉黑" : "踢出";
         page.positiveAction = "/" + action + " " + target;
@@ -1875,68 +1891,350 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
     return page;
 }
 
-// 只接受当前弹窗的一次选择。系统返回键和点弹窗外部都按关闭处理。
-public void selectMenuAction(GroupMenu menu, Object dialog, String action) {
-    if (pluginStopped || menu != activeMenu || menu.dialog != dialog) return;
-    menu.dialog = null;
-    dialog.dismiss();
-    loadMenuPage(menu, action);
-}
-
-public Object menuButton(GroupMenu menu, String action) {
-    if (action == null) return null;
-    return new DialogInterface.OnClickListener() {
-        public void onClick(DialogInterface dialog, int which) { selectMenuAction(menu, dialog, action); }
-    };
-}
-
-public void showMenuPage(GroupMenu menu, MenuPage page) {
-    if (pluginStopped || menu != activeMenu) return;
-    try {
-        if (!hasMenuWindow(menu)) {
-            closeGroupMenu(menu); return;
+// 开关按点按顺序保存。导航和确认按钮只接受当前页的一次操作。
+public boolean selectMenuAction(GroupMenu menu, MenuPage page, String action) {
+    if (pluginStopped || menu != activeMenu || menu.page != page || menu.loading || !menu.dialog.isShowing()) return false;
+    if (action != null && action.startsWith("/toggle ")) {
+        menu.pendingSwitches++;
+        menu.dialog.setCancelable(false);
+        loadMenuPage(menu, action);
+    } else if (action == null) {
+        if (menu.pendingSwitches == 0) closeGroupMenu(menu);
+        else {
+            menu.loading = true;
+            menu.closeWhenSaved = true;
+            Object done = menu.dialog.getWindow().getDecorView().findViewWithTag(page.positiveLabel);
+            done.setText("保存中…");
+            done.setEnabled(false);
         }
-        Object builder = new AlertDialog.Builder(menu.activity);
-        builder.setTitle(page.title);
-        if (page.choices.isEmpty()) {
-            builder.setMessage(page.message);
+    } else {
+        menu.loading = true;
+        loadMenuPage(menu, action);
+    }
+    return true;
+}
+
+class MenuColors {
+    int panel, surface, text, muted, line, accent, onAccent, track, activeTint, activeText, danger, onDanger, ripple;
+}
+
+public MenuColors menuColors(boolean night) {
+    MenuColors c = new MenuColors();
+    c.panel = Color.parseColor(night ? "#171F28" : "#FFFFFF");
+    c.surface = Color.parseColor(night ? "#23303D" : "#F5F6FA");
+    c.text = Color.parseColor(night ? "#EFF5FA" : "#142530");
+    c.muted = Color.parseColor(night ? "#B0C1CD" : "#506674");
+    c.line = Color.parseColor(night ? "#384857" : "#DEE6EC");
+    c.accent = Color.parseColor(night ? "#40D6F5" : "#00CAFC");
+    c.onAccent = Color.parseColor("#053344");
+    c.track = Color.parseColor(night ? "#657A89" : "#718592");
+    c.activeTint = Color.parseColor(night ? "#123D48" : "#DCF7FC");
+    c.activeText = Color.parseColor(night ? "#85E3F6" : "#005D75");
+    c.danger = Color.parseColor(night ? "#FFB4AB" : "#A83435");
+    c.onDanger = Color.parseColor(night ? "#590F14" : "#FFFFFF");
+    c.ripple = Color.parseColor(night ? "#26FFFFFF" : "#18093E51");
+    return c;
+}
+
+public int menuDp(Object ctx, int dp) {
+    return Math.round(ctx.getResources().getDisplayMetrics().density * dp);
+}
+
+public Object menuShape(Object ctx, int color, int radius) {
+    Object shape = new GradientDrawable();
+    shape.setColor(color);
+    shape.setCornerRadius((float) menuDp(ctx, radius));
+    return shape;
+}
+
+public Object menuRipple(Object ctx, int fill, int radius, MenuColors c) {
+    if (fill == Color.TRANSPARENT)
+        return new RippleDrawable(ColorStateList.valueOf(c.ripple), null, menuShape(ctx, Color.WHITE, radius));
+    return new RippleDrawable(ColorStateList.valueOf(c.ripple), menuShape(ctx, fill, radius), null);
+}
+
+public void menuPad(Object v, int x, int y) {
+    int dx = menuDp(v.getContext(), x);
+    int dy = menuDp(v.getContext(), y);
+    v.setPadding(dx, dy, dx, dy);
+}
+
+public Object menuText(Object ctx, String value, int sp, int color, boolean medium) {
+    Object v = new TextView(ctx);
+    v.setText(value);
+    v.setTextColor(color);
+    v.setTextSize((float) sp);
+    if (medium) v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    v.setIncludeFontPadding(false);
+    return v;
+}
+
+public Object menuColumn(Object ctx) {
+    Object box = new LinearLayout(ctx);
+    box.setOrientation(LinearLayout.VERTICAL);
+    return box;
+}
+
+public void menuAdd(Object parent, Object child, int gap) {
+    Object params = new LinearLayout.LayoutParams(-1, -2);
+    params.topMargin = menuDp(parent.getContext(), gap);
+    parent.addView(child, params);
+}
+
+public void menuBind(Object view, GroupMenu menu, MenuPage page, String action) {
+    view.setOnClickListener(new View.OnClickListener() {
+        public void onClick(View v) { selectMenuAction(menu, page, action); }
+    });
+}
+
+public Object menuNav(Object ctx, GroupMenu menu, MenuPage page, String label, String action, MenuColors c) {
+    Object row = new LinearLayout(ctx);
+    row.setTag(action);
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    row.setMinimumHeight(menuDp(ctx, 50));
+    row.setFocusable(true);
+    menuPad(row, 14, 10);
+    row.setBackground(menuRipple(ctx, action.equals(page.neutralAction) ? c.surface : Color.TRANSPARENT, 12, c));
+    Object name = menuText(ctx, label, 15, c.text, true);
+    row.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
+    Object arrow = menuText(ctx, "›", 23, c.muted, false);
+    row.addView(arrow);
+    row.setContentDescription(label);
+    name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    menuBind(row, menu, page, action);
+    return row;
+}
+
+public Object menuKnob(Object ctx, int color) {
+    Object base = menuShape(ctx, Color.TRANSPARENT, 16);
+    base.setSize(menuDp(ctx, 22), menuDp(ctx, 22));
+    Drawable[] layers = { base, menuShape(ctx, color, 16) };
+    Object knob = new LayerDrawable(layers);
+    int inset = menuDp(ctx, 3);
+    knob.setLayerInset(1, inset, inset, inset, inset);
+    return knob;
+}
+
+public Object menuTrack(Object ctx, int color) {
+    Object track = menuShape(ctx, color, 20);
+    track.setSize(menuDp(ctx, 42), menuDp(ctx, 22));
+    return track;
+}
+
+public Object menuSwitch(Object ctx, GroupMenu menu, MenuPage page, String key, String label, String hint, MenuColors c) {
+    Object sw = new Switch(ctx);
+    sw.setTag(key);
+    sw.setGravity(Gravity.CENTER_VERTICAL);
+    sw.setMinimumHeight(menuDp(ctx, 58));
+    sw.setTextSize(16f);
+    sw.setTextColor(c.text);
+    sw.setAllCaps(false);
+    sw.setIncludeFontPadding(false);
+    sw.setShowText(false);
+    sw.setSplitTrack(false);
+    sw.setSwitchMinWidth(menuDp(ctx, 42));
+    sw.setSwitchPadding(menuDp(ctx, 10));
+    menuPad(sw, 14, 10);
+    sw.setBackground(menuRipple(ctx, Color.TRANSPARENT, 12, c));
+    Object caption = new SpannableString(label + "\n" + hint);
+    int end = caption.length();
+    caption.setSpan(new RelativeSizeSpan(0.78f), label.length() + 1, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    caption.setSpan(new ForegroundColorSpan(c.muted), label.length() + 1, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    sw.setSingleLine(false);
+    sw.setText(caption);
+
+    int[] checkedState = { android.R.attr.state_checked };
+    Object track = new StateListDrawable();
+    track.addState(checkedState, menuTrack(ctx, c.accent));
+    track.addState(new int[0], menuTrack(ctx, c.track));
+    Object thumb = new StateListDrawable();
+    thumb.addState(checkedState, menuKnob(ctx, c.onAccent));
+    thumb.addState(new int[0], menuKnob(ctx, Color.WHITE));
+    sw.setTrackDrawable(track);
+    sw.setThumbDrawable(thumb);
+    sw.setTrackTintList(null);
+    sw.setThumbTintList(null);
+    sw.setChecked(page.enabledFeatures.contains(key));
+    // 拖动和点按都会经过 checked 监听。回显持久化结果时避免再次提交。
+    sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+        public void onCheckedChanged(CompoundButton button, boolean checked) {
+            if (menu.binding) return;
+            if (!selectMenuAction(menu, page, "/toggle " + key + (checked ? " on" : " off"))) {
+                button.setChecked(page.enabledFeatures.contains(key));
+            }
+        }
+    });
+    return sw;
+}
+
+public Object menuButton(Object ctx, GroupMenu menu, MenuPage page, String label, String action, boolean primary, MenuColors c) {
+    boolean destructive = "/off".equals(action) || (action != null && (action.startsWith("/kick ") || action.startsWith("/ban ")));
+    Object button = new Button(ctx);
+    button.setTag(action == null ? label : action);
+    button.setAllCaps(false);
+    button.setSingleLine(false);
+    button.setText(label);
+    button.setTextSize(15f);
+    button.setTextColor(destructive ? c.onDanger : (primary ? c.onAccent : ("disable".equals(action) ? c.danger : c.text)));
+    button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    button.setStateListAnimator(null);
+    button.setBackgroundTintList(null);
+    button.setBackground(menuRipple(ctx, destructive ? c.danger : (primary ? c.accent : c.surface), 14, c));
+    button.setMinWidth(0);
+    button.setMinimumWidth(0);
+    button.setMinHeight(0);
+    button.setMinimumHeight(menuDp(ctx, 48));
+    menuPad(button, 8, 8);
+    menuBind(button, menu, page, action);
+    return button;
+}
+
+public Object buildMenuView(GroupMenu menu, MenuPage page, MenuColors c) {
+    Object ctx = menu.dialog.getContext();
+    Object scroll = new ScrollView(ctx);
+    scroll.setTag("panel");
+    scroll.setVerticalScrollBarEnabled(false);
+    scroll.setBackground(menuShape(ctx, c.panel, 24));
+    scroll.setClipToOutline(true);
+    Object body = menuColumn(ctx);
+    menuPad(body, 20, 20);
+    scroll.addView(body);
+    Object header = new LinearLayout(ctx);
+    header.setGravity(Gravity.CENTER_VERTICAL);
+    menuAdd(body, header, 0);
+    Object accent = new View(ctx);
+    accent.setBackground(menuShape(ctx, c.accent, 2));
+    Object mark = new LinearLayout.LayoutParams(menuDp(ctx, 4), menuDp(ctx, 23));
+    mark.rightMargin = menuDp(ctx, 9);
+    header.addView(accent, mark);
+    Object title = menuText(ctx, page.title, 22, c.text, true);
+    title.setTag("title");
+    header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+    if (page.status != null) {
+        boolean enabled = page.enabledFeatures != null;
+        Object status = menuText(ctx, page.status, 12, enabled ? c.activeText : c.muted, true);
+        status.setTag("status");
+        status.setBackground(menuShape(ctx, enabled ? c.activeTint : c.surface, 20));
+        menuPad(status, 10, 5);
+        Object badge = new LinearLayout.LayoutParams(-2, -2);
+        badge.leftMargin = menuDp(ctx, 8);
+        header.addView(status, badge);
+    }
+    Object group = menuText(ctx, menu.groupLabel, 14, c.muted, false);
+    group.setTag("group");
+    menuAdd(body, group, 7);
+    if (page.message != null) {
+        Object note = menuText(ctx, page.message, 15, c.text, false);
+        note.setTag("message");
+        note.setTextIsSelectable(true);
+        note.setLineSpacing((float) menuDp(ctx, 3), 1f);
+        menuPad(note, 14, 14);
+        note.setBackground(menuShape(ctx, c.surface, 14));
+        menuAdd(body, note, 18);
+    }
+    if (!page.choices.isEmpty()) {
+        if (page.enabledFeatures != null) menuAdd(body, menuText(ctx, "本群功能", 13, c.muted, true), 17);
+        Object card = menuColumn(ctx);
+        card.setBackground(menuShape(ctx, c.surface, 15));
+        card.setClipToOutline(true);
+        menuAdd(body, card, page.enabledFeatures == null ? 18 : 8);
+        int index = 0;
+        for (Object option : page.choices.keySet()) {
+            String key = (String) option;
+            String label = (String) page.choices.get(key);
+            if (index > 0) {
+                Object line = new View(ctx);
+                line.setBackgroundColor(c.line);
+                Object inset = new LinearLayout.LayoutParams(-1, menuDp(ctx, 1));
+                inset.leftMargin = inset.rightMargin = menuDp(ctx, 14);
+                card.addView(line, inset);
+            }
+            Object row = page.enabledFeatures == null ? menuNav(ctx, menu, page, label, key, c)
+                : menuSwitch(ctx, menu, page, key, label, groupFeatureHints[index], c);
+            menuAdd(card, row, 0);
+            index++;
+        }
+    }
+    if (page.neutralLabel != null) {
+        menuAdd(body, menuNav(ctx, menu, page, page.neutralLabel, page.neutralAction, c), 10);
+    }
+    Object footer = new LinearLayout(ctx);
+    footer.setGravity(Gravity.CENTER_VERTICAL);
+    menuAdd(body, footer, 16);
+    boolean single = page.positiveLabel == null;
+    Object secondary = menuButton(ctx, menu, page, page.negativeLabel, page.back, single, c);
+    footer.addView(secondary, new LinearLayout.LayoutParams(0, -2, 1f));
+    if (!single) {
+        Object primary = menuButton(ctx, menu, page, page.positiveLabel, page.positiveAction, true, c);
+        Object slot = new LinearLayout.LayoutParams(0, -2, 1f);
+        slot.leftMargin = menuDp(ctx, 10);
+        footer.addView(primary, slot);
+    }
+    return scroll;
+}
+
+public void showMenuPage(GroupMenu menu, MenuPage page, boolean switchResult) {
+    if (pluginStopped || activeMenu != menu) return;
+    try {
+        if (!hasMenuWindow(menu)) { closeGroupMenu(menu); return; }
+        if (menu.dialog != null && !menu.dialog.isShowing()) return;
+        if (page.notice != null && !page.notice.isEmpty()) toast(page.notice);
+        if (switchResult) {
+            menu.pendingSwitches--;
+            if (menu.pendingSwitches > 0) return;
+            menu.dialog.setCancelable(true);
+            if (menu.closeWhenSaved) { closeGroupMenu(menu); return; }
+        }
+        if (menu.page != null && menu.page.enabledFeatures != null && page.enabledFeatures != null) {
+            menu.page.enabledFeatures = page.enabledFeatures;
+            Object root = menu.dialog.getWindow().getDecorView();
+            menu.binding = true;
+            try {
+                for (String key : groupFeatureKeys) {
+                    root.findViewWithTag(key).setChecked(page.enabledFeatures.contains(key));
+                }
+            } finally { menu.binding = false; }
         } else {
-            List actions = new ArrayList(page.choices.keySet());
-            String[] labels = new String[actions.size()];
-            for (int i = 0; i < labels.length; i++) labels[i] = (String) page.choices.get(actions.get(i));
-            if (page.enabledFeatures != null) {
-                // QFun 在初始化脚本类的 boolean[] 字段时可能报错。只在传给 Android 控件时创建数组。
-                boolean[] initialChecks = new boolean[labels.length];
-                for (int i = 0; i < labels.length; i++) initialChecks[i] = page.enabledFeatures.contains(actions.get(i));
-                builder.setMultiChoiceItems(labels, initialChecks, new DialogInterface.OnMultiChoiceClickListener() {
-                    public void onClick(DialogInterface dialog, int index, boolean on) {
-                        selectMenuAction(menu, dialog, "/toggle " + actions.get(index) + (on ? " on" : " off"));
+            boolean night = (menu.activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            if (menu.dialog == null) {
+                Object dialog = new Dialog(menu.activity, night ? android.R.style.Theme_Material_Dialog_NoActionBar
+                    : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
+                dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+                menu.dialog = dialog;
+                dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    public void onDismiss(DialogInterface dismissed) {
+                        synchronized (menuLock) { if (activeMenu == menu) activeMenu = null; }
                     }
                 });
-            } else {
-                builder.setItems(labels, new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface dialog, int index) { selectMenuAction(menu, dialog, (String) actions.get(index)); }
-                });
+                dialog.setCanceledOnTouchOutside(true);
+                Object window = dialog.getWindow();
+                window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                window.setGravity(Gravity.CENTER);
+                window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                window.setDimAmount(0.46f);
             }
+            menu.page = page;
+            Object scroll = buildMenuView(menu, page, menuColors(night));
+            menu.dialog.setContentView(scroll);
+            Object frame = new Rect();
+            menu.activity.getWindow().getDecorView().getWindowVisibleDisplayFrame(frame);
+            Object metrics = menu.activity.getResources().getDisplayMetrics();
+            int width = frame.width() > 0 ? frame.width() : metrics.widthPixels;
+            int height = frame.height() > 0 ? frame.height() : metrics.heightPixels;
+            int margin = menuDp(menu.activity, 32);
+            width = Math.min(menuDp(menu.activity, 420), Math.max(1, width - margin));
+            height = Math.max(1, height - margin);
+            scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST));
+            menu.dialog.getWindow().setLayout(width, scroll.getMeasuredHeight());
+            if (!menu.dialog.isShowing()) menu.dialog.show();
         }
-        builder.setNegativeButton(page.negativeLabel, menuButton(menu, page.back));
-        if (page.positiveLabel != null) builder.setPositiveButton(page.positiveLabel, menuButton(menu, page.positiveAction));
-        if (page.neutralLabel != null) builder.setNeutralButton(page.neutralLabel, menuButton(menu, page.neutralAction));
-        Object dialog = builder.create();
-        menu.dialog = dialog;
-        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            public void onDismiss(DialogInterface dismissed) {
-                synchronized (menuLock) {
-                    if (activeMenu == menu && menu.dialog == dismissed) activeMenu = null;
-                }
-            }
-        });
-        dialog.show();
-        if (page.notice != null && !page.notice.isEmpty()) toast(page.notice);
+        if (!switchResult) menu.loading = false;
     } catch (Exception e) {
-        closeGroupMenu(menu);
         log("显示群管菜单失败 群=" + menu.groupId + " " + e);
-        toast("无法打开群管菜单，请回到群聊重试");
+        closeGroupMenu(menu);
+        toast("无法显示群管菜单");
     }
 }
 
