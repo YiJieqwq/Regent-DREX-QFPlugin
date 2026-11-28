@@ -387,6 +387,78 @@ public class QFunRegression {
         return (boolean) interpreter.eval("getGroupState(\"" + group + "\").vote != null");
     }
 
+    void checkVoteToggle() throws Exception {
+        String fresh = "800007";
+        post(fresh, OWNER, "/on");
+        post(fresh, OWNER, "/status");
+        check(last().contains("投票功能: 关"), "new group defaults to voting off");
+        command("/status");
+        check(last().contains("投票功能: 关") && last().contains("禁言期间退群拉黑: 开"),
+                "existing settings without a vote key default to voting off");
+        command("/help");
+        check(last().contains("/toggle vote on|off"), "help explains vote switch");
+        post(A, MEMBER, "/toggle vote on");
+        check(last().contains("权限不足"), "only host or delegate can enable voting");
+        for (String request : List.of("/vote kick " + TARGET, "/vote status", "/vote cancel",
+                "/vote set count 20", "/vote set timeout 300")) {
+            command(request);
+            check(last().contains("/toggle vote on") && !hasVote(A), "disabled command: " + request);
+        }
+        check("missing".equals(call("getGlobalConfig", "vote_count", "missing"))
+                && "missing".equals(call("getGlobalConfig", "vote_timeout", "missing")), "disabled group cannot edit global settings");
+        int replies = host.replies.size();
+        post(A, MEMBER, "/yes");
+        check(host.replies.size() == replies, "no reply to /yes with voting off");
+        effects();
+
+        post(A, DELEGATE, "/toggle vote on");
+        command("/status");
+        check(last().contains("投票功能: 开") && last().contains("禁言期间退群拉黑: 开"),
+                "delegate enabled voting and preserved other settings");
+        post(A, MEMBER, "/vote set count 20");
+        check(last().contains("权限不足") && "missing".equals(call("getGlobalConfig", "vote_count", "missing")),
+                "voting does not grant settings access");
+        post(B, MEMBER, "/vote kick " + TARGET);
+        check(!hasVote(B) && last().contains("/toggle vote on"), "enabling one group does not enable another");
+        post(B, OWNER, "/toggle vote on");
+        post(B, MEMBER, "/vote kick " + TARGET);
+        TimerTask otherGroup = timer(B);
+        post(A, MEMBER, "/vote kick " + TARGET);
+        TimerTask old = timer(A);
+        post(A, DELEGATE, "/toggle vote off");
+        check(last().contains("当前投票已取消") && !hasVote(A) && !old.cancel(), "disabling cancels the scheduled task");
+        replies = host.replies.size();
+        old.run();
+        post(A, DELEGATE, "/yes");
+        check(host.replies.size() == replies && timer(B) == otherGroup, "disabled group and timer stay silent");
+        effects();
+        command("/toggle vote on");
+        command("/vote kick " + OTHER);
+        TimerTask replacement = timer(A);
+        replies = host.replies.size();
+        old.run();
+        check(timer(A) == replacement && host.replies.size() == replies, "old timer cannot end a vote after re-enabling");
+        post(B, OWNER, "/toggle vote off");
+        check(!hasVote(B) && timer(A) == replacement, "other group can independently cancel its vote");
+        command("/vote cancel");
+
+        call("unLoadPlugin");
+        start();
+        command("/status");
+        check(last().contains("投票功能: 开"), "enabled flag survives reload");
+        post(B, OWNER, "/status");
+        check(last().contains("投票功能: 关") && last().contains("禁言期间退群拉黑: 开"),
+                "disabled flag and other group settings survive reload");
+
+        Path broken = dataDirectory.resolve("config/group_config/" + fresh + ".json");
+        Files.writeString(broken, "{");
+        post(fresh, DELEGATE, "/toggle vote on");
+        check(last().contains("未能保存") && "{".equals(Files.readString(broken)), "unreadable config preserved on toggle");
+        check(host.errors.size() == 1 && host.errors.get(0).contains(fresh), "failed save identifies group in log");
+        host.errors.clear();
+        post(fresh, OWNER, "/off");
+    }
+
     void checkRemovalRoles() throws Exception {
         String hostKey = A + "/" + OWNER, targetKey = A + "/" + TARGET;
         for (String hostRole : Arrays.asList("MEMBER", null, "UNKNOWN_ADMIN")) {
@@ -423,6 +495,7 @@ public class QFunRegression {
         effects();
         host.roles.remove(hostKey);
 
+        command("/toggle vote on");
         command("/vote set count 2");
         host.roles.put(targetKey, "OWNER");
         command("/vote fban " + TARGET);
@@ -486,6 +559,7 @@ public class QFunRegression {
     }
 
     void checkVotes() throws Exception {
+        command("/toggle vote on");
         command("/vote set count 3");
         command("/vote set timeout 10");
         command("/vote mute " + TARGET + " 30s cancel");
@@ -518,6 +592,7 @@ public class QFunRegression {
         check(last().contains("没有进行中的投票"), "no state after completion");
 
         post(B, OWNER, "/on");
+        post(B, OWNER, "/toggle vote on");
         post(B, OWNER, "/vote set timeout 10");
         post(B, OWNER, "/vote kick " + TARGET);
         command("/vote set timeout 60");
@@ -552,6 +627,7 @@ public class QFunRegression {
             tests.checkMuteEvents();
             tests.checkDelegateUnmute();
             tests.checkGroupIsolation();
+            tests.checkVoteToggle();
             tests.checkRemovalRoles();
             tests.checkVotes();
             tests.check(tests.host.errors.isEmpty(), "unexpected host errors");

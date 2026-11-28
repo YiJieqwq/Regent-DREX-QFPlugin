@@ -6,10 +6,12 @@ Regent-DREX v1.5
 基于MIT协议开源
 
 ## 新增功能
+/toggle vote on|off  开启或关闭本群投票，默认关闭。关闭时立即取消当前投票。
 /vote mute @someone <时间> <理由>  投票禁言
 /vote kick/ban/fban @someone 理由  投票踢出
-/vote set count <人数>  管理设置投票所需人数
-/vote set timeout <时间(秒)>  管理设置投票保留时长
+/yes  同意本群当前投票
+/vote set count <人数>  设置后续投票所需票数，所有群共用
+/vote set timeout <秒>  设置后续投票保留时长，所有群共用
 /vote status  查看投票状态
 /vote cancel  取消当前投票
 
@@ -43,6 +45,7 @@ muteonat 被艾特后禁言发出者
 autoban 被禁言者退群自动拉黑
 selftitle 自助头衔获取
 unmutedelegate 自动解禁代管
+vote 按群开启投票
 
 保护规则： 宿主和代管均不可被操作，代管不能操作其他代管。无权限和未知指令直接忽略。
 踢出和封禁要求宿主在操作所在群具有管理权限，且目标为普通成员。身份无法确认时跳过。投票执行、各联盟群和黑名单成员入群时都会复查。

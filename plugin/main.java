@@ -155,40 +155,42 @@ File getGroupConfigFile(String groupId) {
     return new File(dir, groupId + ".json");
 }
 
-public String getGroupConfig(String groupId, String key, String def) {
-    File f = getGroupConfigFile(groupId);
-    if (!f.exists()) return def;
+public JSONObject readGroupSettings(File f) {
+    if (!f.exists()) return new JSONObject();
+    BufferedReader reader = new BufferedReader(new FileReader(f));
+    StringBuilder contents = new StringBuilder();
     try {
-        BufferedReader br = new BufferedReader(new FileReader(f));
-        StringBuilder sb = new StringBuilder();
         String line;
-        while ((line = br.readLine()) != null) sb.append(line);
-        br.close();
-        JSONObject json = new JSONObject(sb.toString());
-        return json.optString(key, def);
+        while ((line = reader.readLine()) != null) contents.append(line).append("\n");
+    } finally { reader.close(); }
+    String raw = contents.toString().trim();
+    return raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+}
+
+public String getGroupConfig(String groupId, String key, String def) {
+    try {
+        return readGroupSettings(getGroupConfigFile(groupId)).optString(key, def);
     } catch (Exception e) { return def; }
 }
 
-public void setGroupConfig(String groupId, String key, String value) {
+public boolean setGroupConfig(String groupId, String key, String value) {
     File f = getGroupConfigFile(groupId);
-    JSONObject json = new JSONObject();
-    if (f.exists()) {
-        try {
-            BufferedReader br = new BufferedReader(new FileReader(f));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-            br.close();
-            json = new JSONObject(sb.toString());
-        } catch (Exception e) { }
-    }
+    File pending = null;
     try {
+        JSONObject json = readGroupSettings(f);
         if (value == null) json.remove(key);
         else json.put(key, value);
-        PrintWriter pw = new PrintWriter(new FileWriter(f));
-        pw.print(json.toString(2));
-        pw.close();
-    } catch (Exception e) { log("setGroupConfigError: " + e); }
+        pending = File.createTempFile("group-", ".tmp", f.getParentFile());
+        Writer writer = new FileWriter(pending);
+        try { writer.write(json.toString(2)); }
+        finally { writer.close(); }
+        if (!pending.renameTo(f)) throw new IOException("无法替换 " + f);
+    } catch (Exception e) {
+        if (pending != null) pending.delete();
+        log("保存群设置失败 群=" + groupId + " " + e);
+        return false;
+    }
+    return true;
 }
 
 public boolean isEnabled(String groupId, String feature) {
@@ -972,6 +974,7 @@ Map commandHandlers = new HashMap();
             String autoBan = isEnabled(groupId, "autoban") ? "开" : "关";
             String selfTitle = isEnabled(groupId, "selftitle") ? "开" : "关";
             String unmuteDel = isEnabled(groupId, "unmutedelegate") ? "开" : "关";
+            String voteOn = isEnabled(groupId, "vote") ? "开" : "关";
             String defaultMuteTime = getGlobalConfig("default_mute_time", "2592000");
             
             String fb = "群状态:\n" +
@@ -979,6 +982,7 @@ Map commandHandlers = new HashMap();
                 "禁言期间退群拉黑: " + autoBan + "\n" +
                 "自助头衔: " + selfTitle + "\n" +
                 "自动解禁代管: " + unmuteDel + "\n" +
+                "投票功能: " + voteOn + "\n" +
                 "联盟群: " + (isAllianceGroup(groupId) ? "是" : "否");
             sendReplyFeedback(groupId, replyMsgId, fb);
         }
@@ -1049,6 +1053,7 @@ Map commandHandlers = new HashMap();
                 sb.append("/fban @用户 [理由] - 联盟封禁\n");
                 sb.append("/unfban @用户 [原因] - 解除联盟封禁\n");
                 sb.append("/toggle muteonat|autoban|selftitle|unmutedelegate on|off\n");
+                sb.append("/toggle vote on|off - 本群投票，默认关闭，关闭时取消当前投票\n");
                 sb.append("/set mutetime <秒> - 默认禁言时间\n");
                 sb.append("/status - 查看状态\n");
             }
@@ -1104,7 +1109,7 @@ public void expireVote(VoteSession expected) {
     synchronized (state) {
         if (pluginStopped || state.vote != expected) return;
         clearVote(state);
-        if (isSessionEnabled(expected.groupId)) {
+        if (isSessionEnabled(expected.groupId) && isEnabled(expected.groupId, "vote")) {
             sendFeedback(expected.groupId, "❌ 投票未通过 [" + expected.yesVoters.size() + "/" + expected.required
                 + ", 已超时]\n目标: " + expected.targetName + "(" + expected.targetUin + ")");
         }
@@ -1512,13 +1517,21 @@ public void handleGroupMessage(String groupId, String senderUin, Object msg) {
             handleToggle(groupId, senderUin, text, replyMsgId);
             return;
         }
-        if ("/vote".equals(args.command) && "set".equals(args.subCommand)) {
-            handleVoteSet(groupId, senderUin, text, replyMsgId);
-            return;
-        }
-        if (text.equalsIgnoreCase("/yes")) {
-            handleVoteYes(groupId, senderUin);
-            return;
+        boolean yes = text.equalsIgnoreCase("/yes");
+        if (yes || "/vote".equals(args.command)) {
+            if (!isEnabled(groupId, "vote")) {
+                clearVote(getGroupState(groupId));
+                if (!yes) sendReplyFeedback(groupId, replyMsgId, "本群投票已关闭，宿主或代管可用 /toggle vote on 开启");
+                return;
+            }
+            if (yes) {
+                handleVoteYes(groupId, senderUin);
+                return;
+            }
+            if ("set".equals(args.subCommand)) {
+                handleVoteSet(groupId, senderUin, text, replyMsgId);
+                return;
+            }
         }
         CommandHandler handler = (CommandHandler) commandHandlers.get(args.command);
         if (handler != null) handler.handle(groupId, senderUin, args, replyMsgId);
@@ -1593,55 +1606,51 @@ public void handleToggle(String groupId, String operatorUin, String text, long r
         sendReplyFeedback(groupId, replyMsgId, "权限不足"); return;
     }
     
+    String features = "muteonat autoban selftitle unmutedelegate vote";
     String[] parts = text.split("\\s+");
     if (parts.length < 3) {
-        sendReplyFeedback(groupId, replyMsgId, "格式错误: /toggle <功能名> on|off\n功能: muteonat autoban selftitle unmutedelegate");
+        sendReplyFeedback(groupId, replyMsgId, "格式错误: /toggle <功能名> on|off\n功能: " + features);
         return;
     }
-    
-    String feature = parts[1].toLowerCase();
-    String state = parts[2].toLowerCase();
-    
+    String feature = parts[1].toLowerCase(Locale.ROOT);
+    String state = parts[2].toLowerCase(Locale.ROOT);
     if (!"on".equals(state) && !"off".equals(state)) {
         sendReplyFeedback(groupId, replyMsgId, "格式错误: /toggle " + feature + " on|off");
         return;
     }
-    
-    Set validFeatures = new HashSet();
-    validFeatures.add("muteonat");
-    validFeatures.add("autoban");
-    validFeatures.add("selftitle");
-    validFeatures.add("unmutedelegate");
-    
-    if (!validFeatures.contains(feature)) {
-        sendReplyFeedback(groupId, replyMsgId, "未知功能: " + feature + "\n可用: muteonat autoban selftitle unmutedelegate");
+
+    String nameZh;
+    if ("muteonat".equals(feature)) nameZh = "艾特禁言";
+    else if ("autoban".equals(feature)) nameZh = "禁言期间退群拉黑";
+    else if ("selftitle".equals(feature)) nameZh = "自助头衔";
+    else if ("unmutedelegate".equals(feature)) nameZh = "自动解禁代管";
+    else if ("vote".equals(feature)) nameZh = "投票功能";
+    else {
+        sendReplyFeedback(groupId, replyMsgId, "未知功能: " + feature + "\n可用: " + features);
         return;
     }
-    
-    String value = "on".equals(state) ? "on" : null;
-    String nameZh = "";
-    
-    if ("muteonat".equals(feature)) { nameZh = "艾特禁言"; setGroupConfig(groupId, "muteonat", value); }
-    else if ("autoban".equals(feature)) {
-        nameZh = "禁言期间退群拉黑";
-        setGroupConfig(groupId, "autoban", value);
-        GroupState group = getGroupState(groupId);
-        if (value != null) refreshMutedMembers(groupId, group, false);
+
+    boolean enabled = "on".equals(state);
+    if (!setGroupConfig(groupId, feature, enabled ? "on" : null)) {
+        sendReplyFeedback(groupId, replyMsgId, "未能保存本群设置，请检查插件日志");
+        return;
+    }
+    GroupState group = getGroupState(groupId);
+    String feedback = nameZh + (enabled ? "已开启" : "已关闭");
+    if ("autoban".equals(feature)) {
+        if (enabled) refreshMutedMembers(groupId, group, false);
         else {
             group.mutedUntil.clear();
             group.muteListLoaded = false;
         }
+    } else if ("unmutedelegate".equals(feature)) {
+        if (enabled) refreshMutedMembers(groupId, group, true);
+        else cancelGroupUnmutes(group);
+    } else if ("vote".equals(feature) && !enabled && group.vote != null) {
+        clearVote(group);
+        feedback += "，当前投票已取消";
     }
-    else if ("selftitle".equals(feature)) { nameZh = "自助头衔"; setGroupConfig(groupId, "selftitle", value); }
-    else if ("unmutedelegate".equals(feature)) {
-        nameZh = "自动解禁代管";
-        setGroupConfig(groupId, feature, value);
-        GroupState group = getGroupState(groupId);
-        if (value == null) cancelGroupUnmutes(group);
-        else refreshMutedMembers(groupId, group, true);
-    }
-    
-    sendReplyFeedback(groupId, replyMsgId, nameZh + "已" + ("on".equals(state) ? "开启" : "关闭") + " 执行人: [atUin="+ operatorUin + "]");
+    sendReplyFeedback(groupId, replyMsgId, feedback + " 执行人: [atUin=" + operatorUin + "]");
 }
 
 // ==================== 生命周期 ====================

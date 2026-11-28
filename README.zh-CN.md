@@ -53,6 +53,14 @@ Regent-DREX 是一个运行在 QFun 环境下的群管理工具，采用注册�
 /fban @someone <理由(可选)>
 /unfban @someone <原因(可选)>
 
+/vote kick|ban|fban @someone [理由]
+/vote mute @someone <时间> [理由]
+/vote status
+/vote cancel
+/yes
+/vote set count <票数>
+/vote set timeout <秒>
+
 /toggle <功能名> on|off
 /set <key> <value>
 /status
@@ -69,7 +77,9 @@ Regent-DREX 是一个运行在 QFun 环境下的群管理工具，采用注册�
 
 支持多个目标的指令可以连续指定成员。理由若以艾特或 QQ 号开头，可用 `--` 标出理由的起点。例如 `/kick @张三 -- @李四 已核实` 只会踢出张三。
 
-每个群同时只能有一场投票。要换一场，先由发起人或管理员执行 `/vote cancel`。调整票数或超时时长从下一场投票生效。
+投票默认关闭，升级后没有设置过投票开关的群也按关闭处理。宿主或代管可在目标群发送 `/toggle vote on` 开启。每个群同时只能有一场投票。发起人、宿主或代管可用 `/vote cancel` 取消，关闭本群投票也会立即取消当前投票。
+
+宿主或代管可在已开启投票的群使用 `/vote set count`（2–50 票，默认 3 票）和 `/vote set timeout`（10–3600 秒，默认 60 秒）。这两项设置对所有群后续发起的投票生效。
 
 ## 功能开关
 
@@ -79,6 +89,7 @@ Regent-DREX 是一个运行在 QFun 环境下的群管理工具，采用注册�
 | `autoban` | 成员在个人禁言期内退群时自动拉黑 | `/toggle autoban on` |
 | `selftitle` | 自助头衔 | `/toggle selftitle off` |
 | `unmutedelegate` | 代管被禁言自动解禁 | `/toggle unmutedelegate on` |
+| `vote` | 本群投票，默认关闭 | `/toggle vote on` |
 
 ## 配置项
 
@@ -91,8 +102,8 @@ Regent-DREX 是一个运行在 QFun 环境下的群管理工具，采用注册�
 | 角色 | 可执行指令 |
 |------|-----------|
 | 宿主 | 全部指令（`/on` `/off` `/admin` `/alliance` 仅宿主） |
-| 代管 | `/mute` `/unmute` `/kick` `/ban` `/fban` `/unfban` `/toggle` `/set` `/status` |
-| 成员 | `/help` |
+| 代管 | `/mute` `/unmute` `/kick` `/ban` `/fban` `/unfban` `/toggle` `/set` `/status`，可管理投票设置和取消投票 |
+| 成员 | `/help`，本群开启投票后可发起或查看投票、用 `/yes` 赞成，以及取消自己发起的投票 |
 
 ### 保护规则
 

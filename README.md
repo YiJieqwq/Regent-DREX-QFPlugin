@@ -53,6 +53,14 @@ Each action reply includes a blue, clickable mention.
 /fban @someone <reason (optional)>
 /unfban @someone <cause (optional)>
 
+/vote kick|ban|fban @someone [reason]
+/vote mute @someone <duration> [reason]
+/vote status
+/vote cancel
+/yes
+/vote set count <votes>
+/vote set timeout <seconds>
+
 /toggle <feature> on|off
 /set <key> <value>
 /status
@@ -69,7 +77,9 @@ Each action reply includes a blue, clickable mention.
 
 Commands that act on multiple members accept consecutive targets. Use `--` when a reason starts with a mention or QQ number. For example, `/kick @Alice -- @Bob confirmed the report` only kicks Alice.
 
-Each group can have one active vote. Its initiator or an administrator can use `/vote cancel` before starting another. Changes to the vote count or timeout apply to the next vote.
+Voting defaults to off, including in groups upgraded without a saved vote setting. The host or a delegate can send `/toggle vote on` in a group to enable voting there. Each group can have one active vote. Its initiator, the host, or a delegate can use `/vote cancel`. Turning voting off also cancels that group’s active vote immediately.
+
+In a group with voting enabled, the host or a delegate can use `/vote set count` (2–50 votes, default 3) and `/vote set timeout` (10–3600 seconds, default 60). Both settings apply to future votes across all groups.
 
 ## Feature Toggles
 
@@ -79,6 +89,7 @@ Each group can have one active vote. Its initiator or an administrator can use `
 | `autoban` | Blacklist members who leave during an active individual mute | `/toggle autoban on` |
 | `selftitle` | Self-service titles | `/toggle selftitle off` |
 | `unmutedelegate` | Auto-unmute a muted delegate | `/toggle unmutedelegate on` |
+| `vote` | Enable voting in this group, off by default | `/toggle vote on` |
 
 ## Configuration Keys
 
@@ -91,8 +102,8 @@ Each group can have one active vote. Its initiator or an administrator can use `
 | Role | Allowed commands |
 |------|-----------|
 | Host | All commands (`/on` `/off` `/admin` `/alliance` are host-only) |
-| Delegate | `/mute` `/unmute` `/kick` `/ban` `/fban` `/unfban` `/toggle` `/set` `/status` |
-| Member | `/help` |
+| Delegate | `/mute` `/unmute` `/kick` `/ban` `/fban` `/unfban` `/toggle` `/set` `/status`, manage vote settings, cancel votes |
+| Member | `/help`, start or view a vote, vote with `/yes`, and cancel their own vote when voting is enabled |
 
 ### Protection Rules
 
