@@ -46,7 +46,8 @@ public class QFunRegression {
             messageMenus.put(name, callback);
         }
         public Map<String,List<Muted>> mutes = new ConcurrentHashMap<>();
-        public boolean muteListUnavailable;
+        public List<String> muteListReads = new CopyOnWriteArrayList<>();
+        public volatile boolean muteListUnavailable;
         public Map<String,String> roles = Collections.synchronizedMap(new HashMap<>());
         public Set<String> failingRoleLookups = ConcurrentHashMap.newKeySet();
         public volatile BiConsumer<String,String> onUnmute;
@@ -58,6 +59,7 @@ public class QFunRegression {
         }
         public List<?> getAllFriend() { return new LinkedList<>(); }
         public List<Muted> getProhibitList(String group) {
+            muteListReads.add(group);
             if (muteListUnavailable) return null;
             return new LinkedList<>(mutes.getOrDefault(group, Collections.emptyList()));
         }
@@ -234,20 +236,22 @@ public class QFunRegression {
         check(banned(A, "911003"), "existing blacklist survives reload");
     }
 
-    TimerTask unmuteCheck() throws Exception {
-        Object group = call("getGroupState", A);
+    TimerTask unmuteCheck(String groupId) throws Exception {
+        Object group = call("getGroupState", groupId);
         synchronized (group) {
-            String pending = "getGroupState(\"" + A + "\").pendingUnmutes.get(\"" + DELEGATE + "\")";
+            String pending = "getGroupState(\"" + groupId + "\").pendingUnmutes.get(\"" + DELEGATE + "\")";
             return (TimerTask) interpreter.eval(pending + " == null ? null : " + pending + ".check");
         }
     }
+    TimerTask unmuteCheck() throws Exception { return unmuteCheck(A); }
 
-    void advanceUnmuteCheck() throws Exception {
-        TimerTask check = unmuteCheck();
+    void advanceUnmuteCheck(String groupId) throws Exception {
+        TimerTask check = unmuteCheck(groupId);
         if (check == null) throw new AssertionError("no pending delegate unmute check");
         check.cancel();
         check.run();
     }
+    void advanceUnmuteCheck() throws Exception { advanceUnmuteCheck(A); }
 
     void checkDelegateUnmute() throws Exception {
         String unmute = "mute " + A + " " + DELEGATE + " 0";
@@ -364,6 +368,95 @@ public class QFunRegression {
         effects(unmute);
         check(unmuteCheck() == null, "synchronous acknowledgement schedules no retry");
         host.onUnmute = null;
+    }
+
+    TimerTask delegateScan(String groupId) throws Exception {
+        return (TimerTask) interpreter.eval("getGroupState(\"" + groupId + "\").delegateScan");
+    }
+
+    void checkOpenChatUnmute() throws Exception {
+        String open = "800011", other = "800012";
+        String release = "mute " + open + " " + DELEGATE + " 0";
+        List<Muted> muted = List.of(new Muted(DELEGATE, 300), new Muted(MEMBER, 300), new Muted("0", 300));
+        post(open, OWNER, "/on");
+        post(other, OWNER, "/on");
+        call("chatInterface", 2, open, "group");
+
+        // Enter the chat once. Enabling the feature cannot read the list yet.
+        Object interval = interpreter.get("delegateScanIntervalMs");
+        interpreter.set("delegateScanIntervalMs", 80L);
+        host.muteListUnavailable = true;
+        post(open, OWNER, "/toggle unmutedelegate on");
+        TimerTask first = delegateScan(open);
+        check(first != null && delegateScan(other) == null, "only opted-in groups have a recurring scan");
+        CountDownLatch released = new CountDownLatch(1);
+        host.onUnmute = (group, user) -> {
+            if (open.equals(group) && DELEGATE.equals(user)) {
+                host.mutes.put(group, List.of(new Muted(MEMBER, 300)));
+                released.countDown();
+            }
+        };
+        host.mutes.put(open, muted);
+        host.mutes.put(other, muted);
+        host.muteListUnavailable = false;
+        check(released.await(4, TimeUnit.SECONDS), "real timer finds a newly muted delegate in a silent, open chat without a callback or re-entry");
+        effects(release);
+        check(host.mutes.get(open).size() == 1 && MEMBER.equals(host.mutes.get(open).get(0).user)
+                && host.mutes.get(other).equals(muted), "ordinary members and the other group's mutes stay intact");
+        check(!host.muteListReads.contains(other), "no polling in the group without auto-unmute");
+        host.onUnmute = null;
+
+        interpreter.set("delegateScanIntervalMs", interval);
+        post(open, OWNER, "/toggle unmutedelegate off");
+        int reads = Collections.frequency(host.muteListReads, open);
+        first.run();
+        check(delegateScan(open) == null && Collections.frequency(host.muteListReads, open) == reads,
+                "switching off invalidates even a queued scan");
+        host.mutes.remove(open);
+        post(open, OWNER, "/toggle unmutedelegate on");
+        TimerTask watch = delegateScan(open);
+        post(open, OWNER, "/toggle unmutedelegate on");
+        call("chatInterface", 2, open, "group");
+        check(watch != first && delegateScan(open) == watch, "re-enabling replaces the watcher once");
+        host.mutes.put(open, muted);
+        first.run(); effects();
+        watch.run();
+        TimerTask pending = unmuteCheck(open);
+        watch.run();
+        check(pending == unmuteCheck(open), "list discovery leaves pending verification intact");
+        for (int i = 0; i < 3; i++) advanceUnmuteCheck(open);
+        effects(release, release, release);
+        watch.run(); watch.run(); effects();
+        check(host.errors.size() == 1 && host.errors.get(0).contains("自动解禁未确认"),
+                "persistent failure does not restart or relog on every scan");
+        host.errors.clear();
+
+        String cooldown = "getGroupState(\"" + open + "\").unmuteRetryAfter.put(\"" + DELEGATE + "\", 0L)";
+        host.roles.put(open + "/" + OWNER, "MEMBER");
+        interpreter.eval(cooldown); watch.run(); effects();
+        host.roles.remove(open + "/" + OWNER);
+        interpreter.eval(cooldown); watch.run(); effects(release);
+        call("shutUpGroup", open, DELEGATE, 0L, OWNER);
+        post(open, OWNER, "/off");
+        reads = Collections.frequency(host.muteListReads, open);
+        watch.run();
+        check(delegateScan(open) == null && Collections.frequency(host.muteListReads, open) == reads,
+                "disabling administration stops the scan");
+        host.mutes.remove(open);
+        post(open, OWNER, "/on");
+        watch = delegateScan(open);
+        check(watch != null, "enabling administration restores its saved watch");
+        call("unLoadPlugin");
+        host.mutes.put(open, muted);
+        watch.run(); effects();
+        host.mutes.remove(open);
+        start();
+        watch = delegateScan(open);
+        check(watch != null, "reload arms the watcher before the next chat entry");
+        host.mutes.put(open, muted); watch.run(); effects(release);
+        post(open, OWNER, "/off");
+        host.mutes.remove(open); host.mutes.remove(other);
+        post(other, OWNER, "/off");
     }
 
     void checkGroupIsolation() throws Exception {
@@ -633,6 +726,7 @@ public class QFunRegression {
             tests.checkCommands();
             tests.checkMuteEvents();
             tests.checkDelegateUnmute();
+            tests.checkOpenChatUnmute();
             tests.checkGroupIsolation();
             tests.checkVoteToggle();
             tests.checkRemovalRoles();

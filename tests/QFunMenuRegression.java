@@ -259,6 +259,30 @@ public class QFunMenuRegression extends QFunRegression {
         assertTrue(host.errors.toString(), host.errors.isEmpty());
     }
 
+    @Test public void enablingAutoUnmuteFromMenuProtectsTheOpenChat() throws Exception {
+        call("chatInterface", 2, A, "测试群");
+        Dialog d = home(A);
+        pick(d, "/on");
+        command("/admin add " + DELEGATE);
+        interpreter.set("delegateScanIntervalMs", 80L);
+        pick(d, "unmutedelegate");
+        assertTrue(checked(d, "unmutedelegate"));
+        view(d, "完成").performClick();
+        drain();
+        assertFalse(d.isShowing());
+
+        CountDownLatch released = new CountDownLatch(1);
+        host.onUnmute = (group, user) -> {
+            if (A.equals(group) && DELEGATE.equals(user)) {
+                host.mutes.remove(group);
+                released.countDown();
+            }
+        };
+        host.mutes.put(A, List.of(new Muted(DELEGATE, 120)));
+        assertTrue("mute appeared without a callback, chat remained open", released.await(4, TimeUnit.SECONDS));
+        effects("mute " + A + " " + DELEGATE + " 0");
+    }
+
     @Test @Config(qualifiers = "zh-rCN-w320dp-h340dp-night-mdpi")
     public void nightPanelScrollsOnShortDisplays() throws Exception {
         Dialog d = home(A); pick(d, "/on");

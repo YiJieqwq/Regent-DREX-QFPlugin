@@ -137,7 +137,9 @@ Muted! User: Alice(123456) Duration: 30m Reason: spamming By: [atUin=789012]
 | User leaves group | When leave-blacklisting is on, adds members whose individual mute is still active to this group’s blacklist |
 | User gets muted | When auto-unmute-delegates is on, unmutes a delegate who was muted |
 
-Automatic unmuting uses the host QQ account’s group permissions and applies to individual mutes. The plugin checks QQ’s mute list and retries up to twice after the initial request. It also checks existing mutes when the feature or group administration is enabled, when the plugin reloads, and when the host enters the group chat. If it cannot confirm the result, search the plugin’s `log.txt` for `自动解禁未确认` to see the group, member, and available diagnostics.
+Automatic unmuting uses the host QQ account’s group permissions and applies to individual mutes. The plugin requests an unmute as soon as it receives the mute event. In groups with moderation and delegate auto-unmute enabled, it also checks QQ’s mute list every 10 seconds. This catches missed events even while the host stays in a silent chat. The plugin also checks existing mutes when the feature or group administration is enabled, when the plugin reloads, and when the host enters the group chat.
+
+Each attempt to clear a mute can submit up to three requests. If QQ still has not confirmed the result, background checks wait a minute before trying again. If QQ reports that the host is still a regular member, the plugin waits for moderation privileges to return. Search the plugin’s `log.txt` for `自动解禁未确认` to see the group, member, and available diagnostics.
 
 ## Storage Layout
 

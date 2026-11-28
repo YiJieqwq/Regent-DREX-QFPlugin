@@ -581,12 +581,17 @@ class GroupState {
     Map mutedUntil = new HashMap();  // UIN -> 到期毫秒时间戳，0 表示已收到解禁事件
     boolean muteListLoaded;
     Map pendingUnmutes = new HashMap();  // UIN -> 正在等待 QQ 确认的个人解禁
+    Map unmuteRetryAfter = new HashMap();  // UIN -> 名单补查可再次提交请求的时间
+    TimerTask delegateScan;
     long lastChatUnmuteScan;
 }
 
 Map groupStates = new HashMap();
 Timer voteTimer = new Timer(true);
 Timer unmuteTimer = new Timer("Regent-DREX-unmute", true);
+Timer muteListTimer = new Timer("Regent-DREX-mute-list", true);
+long delegateScanIntervalMs = 10000L;
+long unmuteCooldownMs = 60000L;
 volatile boolean pluginStopped = false;
 
 public GroupState getGroupState(String groupId) {
@@ -1324,7 +1329,7 @@ public Map readMutedMembers(String groupId) {
             if (item == null) continue;
             String uin = item.user;
             long remaining = item.time;
-            if (uin != null && remaining > 0) active.put(uin, now + remaining * 1000L);
+            if (uin != null && !uin.isEmpty() && !"0".equals(uin) && remaining > 0) active.put(uin, now + remaining * 1000L);
         }
         return active;
     } catch (Exception e) {
@@ -1336,12 +1341,19 @@ public Map readMutedMembers(String groupId) {
 public void cancelDelegateUnmute(GroupState group, String userUin) {
     PendingUnmute pending = (PendingUnmute) group.pendingUnmutes.remove(userUin);
     if (pending != null && pending.check != null) pending.check.cancel();
+    group.unmuteRetryAfter.remove(userUin);
 }
 
 public void cancelGroupUnmutes(GroupState group) {
+    if (group.delegateScan != null) {
+        group.delegateScan.cancel();
+        group.delegateScan = null;
+        muteListTimer.purge();
+    }
     for (Object uin : new ArrayList(group.pendingUnmutes.keySet())) {
         cancelDelegateUnmute(group, (String) uin);
     }
+    group.unmuteRetryAfter.clear();
     group.lastChatUnmuteScan = 0L;
     unmuteTimer.purge();
 }
@@ -1400,6 +1412,7 @@ public void verifyDelegateUnmute(GroupState group, PendingUnmute pending) {
     } else {
         if (pending.attempts >= 3 || (active == null && System.currentTimeMillis() >= pending.muteUntil)) {
             cancelDelegateUnmute(group, uin);
+            group.unmuteRetryAfter.put(uin, System.currentTimeMillis() + unmuteCooldownMs);
             String result = active == null ? "无法读取禁言名单" : "QQ 仍列为禁言";
             String detail = "自动解禁未确认 群=" + groupId + " 成员=" + uin + " 请求次数=" + pending.attempts + " " + result;
             try {
@@ -1417,6 +1430,7 @@ public void verifyDelegateUnmute(GroupState group, PendingUnmute pending) {
 }
 
 public void startDelegateUnmute(GroupState group, String groupId, String uin, long muteUntil) {
+    group.unmuteRetryAfter.remove(uin);
     PendingUnmute pending = (PendingUnmute) group.pendingUnmutes.get(uin);
     if (pending != null) {
         pending.muteUntil = muteUntil;
@@ -1432,11 +1446,34 @@ public void startDelegateUnmute(GroupState group, String groupId, String uin, lo
     scheduleUnmuteCheck(group, pending);
 }
 
+// 只为开启自动解禁的群挂一个补查任务。群聊空闲、未收到禁言回调时也能发现新禁言。
+public void watchDelegateMutes(String groupId, GroupState group) {
+    if (group.delegateScan != null) return;
+    TimerTask scan = new TimerTask() {
+        public void run() {
+            synchronized (group) {
+                try {
+                    if (pluginStopped || group.delegateScan != this) return;
+                    if (isSessionEnabled(groupId) && isEnabled(groupId, "unmutedelegate")) {
+                        refreshMutedMembers(groupId, group, true);
+                    }
+                } catch (Exception e) { log("自动解禁补查异常 群=" + groupId + " " + e); }
+            }
+        }
+    };
+    synchronized (muteListTimer) {
+        if (pluginStopped) return;
+        group.delegateScan = scan;
+        muteListTimer.schedule(scan, delegateScanIntervalMs, delegateScanIntervalMs);
+    }
+}
+
 public void refreshMutedMembers(String groupId, GroupState state, boolean checkDelegates) {
+    if (checkDelegates) watchDelegateMutes(groupId, state);
     boolean seedAutoban = !state.muteListLoaded && isEnabled(groupId, "autoban");
     if (!seedAutoban && !checkDelegates) return;
     Map active = readMutedMembers(groupId);
-    if (active == null) return;
+    if (active == null || pluginStopped) return;
     if (seedAutoban) {
         Map known = new HashMap(active);
         known.putAll(state.mutedUntil);  // 名单读取重试时优先采用已收到的事件，包括解禁
@@ -1446,9 +1483,21 @@ public void refreshMutedMembers(String groupId, GroupState state, boolean checkD
     if (checkDelegates) {
         Set delegates = new HashSet(readLines(getDelegateFile()));
         delegates.add(myUin);
+        state.unmuteRetryAfter.keySet().retainAll(active.keySet());
+        state.unmuteRetryAfter.keySet().retainAll(delegates);
+        long now = System.currentTimeMillis();
         for (Object user : delegates) {
             Long until = (Long) active.get(user);
-            if (until != null) startDelegateUnmute(state, groupId, (String) user, until.longValue());
+            if (until == null || state.pendingUnmutes.containsKey(user)) continue;
+            Long retryAfter = (Long) state.unmuteRetryAfter.get(user);
+            if (retryAfter != null) {
+                if (now < retryAfter.longValue()) continue;
+                if ("MEMBER".equals(getMemberRole(groupId, myUin))) {
+                    state.unmuteRetryAfter.put(user, now + unmuteCooldownMs);
+                    continue;
+                }
+            }
+            startDelegateUnmute(state, groupId, (String) user, until.longValue());
         }
     }
 }
@@ -1520,6 +1569,7 @@ public void chatInterface(int type, String peerUin, String name) {
         if (now - group.lastChatUnmuteScan < 30000L || !isSessionEnabled(peerUin)
                 || !isEnabled(peerUin, "unmutedelegate") || pluginStopped) return;
         group.lastChatUnmuteScan = now;
+        group.unmuteRetryAfter.clear();
         refreshMutedMembers(peerUin, group, true);
     }
 }
@@ -2246,6 +2296,7 @@ public void unLoadPlugin() {
     }
     closeGroupMenu(activeMenu);
     menuWorker.shutdownNow();
+    synchronized (muteListTimer) { muteListTimer.cancel(); }
     synchronized (unmuteTimer) { unmuteTimer.cancel(); }
     synchronized (groupStates) { groupStates.clear(); }
 }

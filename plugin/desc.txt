@@ -1,4 +1,4 @@
-Regent-DREX v1.7.0
+Regent-DREX v1.7.1
 
 基于 DREX 指令路由的 QQ 群管系统，与墨鸦 Strata 同源。
 
@@ -48,7 +48,7 @@ Regent-DREX v1.7.0
 muteonat 被艾特后禁言发出者
 autoban 被禁言者退群自动拉黑
 selftitle 自助头衔获取
-unmutedelegate 自动解禁代管
+unmutedelegate 自动解禁代管，收到禁言事件时立即处理，每 10 秒补查一次本群的个人禁言名单
 vote 按群开启投票
 
 保护规则： 宿主和代管均不可被操作，代管不能操作其他代管。无权限和未知指令直接忽略。
