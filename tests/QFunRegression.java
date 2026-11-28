@@ -73,6 +73,11 @@ public class QFunRegression {
         public void setGroupMemberTitle(String group, String target, String title) { calls.add("title " + target); }
         public void sendReplyMsg(String group, long id, String content, int type) { replies.add(group + " " + content); }
         public void sendMsg(String group, String content, int type) { replies.add(group + " " + content); }
+        public boolean rejectPictures;
+        public void sendPic(String group, String path, int type) {
+            calls.add("pic " + group + " " + type + " " + path);
+            if (rejectPictures) throw new IllegalStateException("picture rejected");
+        }
         public void log(String error) { errors.add(error); }
     }
     Path dataDirectory;
@@ -163,6 +168,38 @@ public class QFunRegression {
             message(A, sender, "@机器人", List.of(OWNER), Map.of(OWNER, "机器人"));
         }
         effects("mute " + A + " " + MEMBER + " 5");
+    }
+
+    void checkHelpImage() throws Exception {
+        String group = "800013";
+        int replies = host.replies.size();
+        post(group, MEMBER, "/help");
+        effects();
+        check(host.replies.size() == replies, "help stays silent in a disabled group");
+
+        post(group, OWNER, "/on");
+        post(group, MEMBER, "/help");
+        effects();
+        check(last().contains("重新解压完整插件包") && host.errors.size() == 1 && host.errors.get(0).contains("help.png"),
+                "incomplete installation reports a missing guide");
+        host.errors.clear();
+        Path installed = Files.copy(Path.of(source).resolveSibling("help.png"), dataDirectory.resolve("help.png"));
+        String picture = "pic " + group + " 2 " + installed.toAbsolutePath();
+        replies = host.replies.size();
+        for (String sender : List.of(OWNER, DELEGATE, MEMBER)) {
+            post(group, sender, "/help");
+            effects(picture);
+        }
+        check(host.replies.size() == replies, "successful help sends only the installed image");
+
+        host.rejectPictures = true;
+        post(group, MEMBER, "/help");
+        effects(picture);
+        check(host.replies.size() == replies + 1 && last().contains("发送失败")
+                && host.errors.size() == 1 && host.errors.get(0).contains(group), "picture rejection gives brief feedback");
+        host.errors.clear();
+        host.rejectPictures = false;
+        post(group, OWNER, "/off");
     }
 
     void checkMuteEvents() throws Exception {
@@ -495,8 +532,6 @@ public class QFunRegression {
         command("/status");
         check(last().contains("投票功能: 关") && last().contains("禁言期间退群拉黑: 开"),
                 "existing settings without a vote key default to voting off");
-        command("/help");
-        check(last().contains("/toggle vote on|off"), "help explains vote switch");
         post(A, MEMBER, "/toggle vote on");
         check(last().contains("权限不足"), "only host or delegate can enable voting");
         for (String request : List.of("/vote kick " + TARGET, "/vote status", "/vote cancel",
@@ -724,6 +759,7 @@ public class QFunRegression {
         try {
             tests.start();
             tests.checkCommands();
+            tests.checkHelpImage();
             tests.checkMuteEvents();
             tests.checkDelegateUnmute();
             tests.checkOpenChatUnmute();

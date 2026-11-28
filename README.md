@@ -16,7 +16,7 @@ Each action reply includes a blue, clickable mention.
 
 1. Extract the CI bundle into the QFun plugin directory
 2. In the target group, open QFun’s floating menu and select **群管菜单 → 启用群管**, or send `/on`
-3. Start using the commands
+3. Send `/help` in that group to receive the complete command guide as a QQ image message
 
 ### Group menu
 

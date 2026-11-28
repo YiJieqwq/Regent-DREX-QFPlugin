@@ -1060,40 +1060,22 @@ Map commandHandlers = new HashMap();
     // ========== /help ==========
     commandHandlers.put("/help", new CommandHandler() {
         public void handle(String groupId, String operatorUin, CommandArgs args, CommandReply reply) {
-            boolean isOwnerOrDel = isOwnerOrDelegate(groupId, operatorUin);
-            StringBuilder sb = new StringBuilder();
-            sb.append("群管指令:\n");
-            sb.append("/mute @用户 <时间> [理由] - 禁言\n");
-            sb.append("/mute all - 全体禁言\n");
-            sb.append("/mute list - 查看禁言列表\n");
-            sb.append("/unmute @用户 - 解禁\n");
-            sb.append("/unmute all - 全体解禁\n");
-            sb.append("/kick @用户 - 踢出\n");
-            sb.append("/ban @用户 - 踢黑\n");
-            sb.append("/ban list - 查看黑名单\n");
-            sb.append("/vote kick|ban|fban @用户 [理由] - 发起投票\n");
-            sb.append("/vote mute @用户 <时间> [理由] - 发起禁言投票\n");
-            sb.append("/vote cancel - 取消投票\n");
-            sb.append("/vote status - 查看投票\n");
-            sb.append("/vote set count|timeout <值> - 投票设置\n");
-            sb.append("/yes - 投同意票\n");
-            if (isOwnerOrDel) {
-                sb.append("/admin add|rm @用户 - 管理代管\n");
-                sb.append("/admin list - 查看代管\n");
-                sb.append("/alliance add|rm - 管理联盟群\n");
-                sb.append("/fban @用户 [理由] - 联盟封禁\n");
-                sb.append("/unfban @用户 [原因] - 解除联盟封禁\n");
-                sb.append("/toggle muteonat|autoban|selftitle|unmutedelegate on|off\n");
-                sb.append("/toggle vote on|off - 本群投票，默认关闭，关闭时取消当前投票\n");
-                sb.append("/set mutetime <秒> - 默认禁言时间\n");
-                sb.append("/status - 查看状态\n");
+            if (reply.local != null) {
+                sendReplyFeedback(groupId, reply, "在群聊中发送 /help 获取完整指令图。");
+                return;
             }
-            sb.append("/on - 启用本群群管\n");
-            sb.append("/off - 禁用本群群管\n");
-            sb.append("/help - 显示此帮助\n\n");
-            sb.append("时间格式: 15s(秒) / 30m(分) / 2h(时) / 1d(天)\n");
-            sb.append("支持 @用户 或直接输入 UIN");
-            sendReplyFeedback(groupId, reply, sb.toString());
+            File image = new File(pluginPath, "help.png");
+            if (!image.isFile() || !image.canRead() || image.length() == 0) {
+                log("无法读取指令图 " + image.getAbsolutePath());
+                sendReplyFeedback(groupId, reply, "指令图缺失或无法读取，请宿主重新解压完整插件包。");
+                return;
+            }
+            try {
+                sendPic(groupId, image.getAbsolutePath(), 2);
+            } catch (Exception e) {
+                log("发送指令图失败 群=" + groupId + " " + e);
+                sendReplyFeedback(groupId, reply, "指令图发送失败，请稍后重试。");
+            }
         }
     });
 }
