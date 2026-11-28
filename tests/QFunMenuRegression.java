@@ -114,6 +114,11 @@ public class QFunMenuRegression extends QFunRegression {
     }
 
     void checkMenu() throws Exception {
+        // The JVM interpreter accepts primitive-array fields that fail during instance initialization on QFun.
+        Class<?> pageType = (Class<?>)interpreter.eval("MenuPage.class");
+        check(Arrays.stream(pageType.getDeclaredFields()).map(field -> field.getType())
+                .noneMatch(type -> type.isArray() && type.getComponentType().isPrimitive()),
+                "menu page must initialize on QFun without a scripted primitive-array field");
         check(host.floatingMenus.containsKey("群管菜单") && host.messageMenus.containsKey("管理此成员"), "registered QFun menus");
         check(host.messageMenuTypes.get("管理此成员").length == 0, "long-press menu registered for all message types");
         call(host.floatingMenus.get("群管菜单"), 1, A, "私聊");
@@ -130,11 +135,14 @@ public class QFunMenuRegression extends QFunRegression {
 
         AlertDialog d = home(A);
         check(d.title.contains(A) && d.title.contains("测试群") && d.message.contains("停用"), "current group shown before enabling");
+        check(d.labels == null && d.checked == null, "disabled page has no list or checkboxes");
         d = pick(d, "启用群管");
-        check(d.labels.size() == 5 && !d.checked[d.labels.indexOf("投票功能")], "five switches show persisted defaults");
+        check(d.labels.equals(List.of("艾特禁言", "禁言期间退群拉黑", "自助头衔", "自动解禁代管", "投票功能"))
+                && Arrays.equals(d.checked, new boolean[5]), "five unchecked switches keep their display order");
         d = pick(d, "禁言期间退群拉黑");
         check(d.checked[d.labels.indexOf("禁言期间退群拉黑")] && !(boolean)call("isEnabled", B, "autoban"), "switch updates only current group");
         d = pick(d, "投票功能");
+        check(Arrays.equals(d.checked, new boolean[]{false, true, false, false, true}), "enabled flags match their own rows");
         post(A, MEMBER, "/vote kick " + TARGET);
         int chatReplies = host.replies.size();
         d = pick(d, "投票功能");
@@ -142,6 +150,8 @@ public class QFunMenuRegression extends QFunRegression {
 
         host.mutes.put(A, List.of(new Muted(OTHER, 55)));
         AlertDialog lists = pick(d, "名单与投票");
+        check(lists.checked == null && lists.labels.equals(List.of("禁言名单", "本群黑名单", "全局代管名单", "当前投票")),
+                "list navigation uses ordinary single-choice rows");
         d = pick(lists, "禁言名单");
         check(d.message.contains(OTHER), "live QQ mute list shown locally");
         lists = pick(d, "返回");

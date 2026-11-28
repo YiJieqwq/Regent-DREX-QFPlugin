@@ -1695,9 +1695,8 @@ class GroupMenu {
 class MenuPage {
     String title;
     String message;
-    String[] labels;
-    String[] actions;
-    boolean[] checked;
+    Map choices = new LinkedHashMap();  // 操作 -> 显示文字，按菜单顺序排列
+    Set enabledFeatures;                // 仅开关页使用，空集合表示全部关闭
     String positiveLabel;
     String positiveAction;
     String negativeLabel = "关闭";
@@ -1821,10 +1820,12 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
         page.positiveAction = "/on";
     } else if ("home".equals(action)) {
         page.title = "群管菜单\n" + menu.groupLabel;
-        page.labels = groupFeatureNames;
-        page.actions = groupFeatureKeys;
-        page.checked = new boolean[groupFeatureKeys.length];
-        for (int i = 0; i < page.checked.length; i++) page.checked[i] = isEnabled(groupId, groupFeatureKeys[i]);
+        page.enabledFeatures = new HashSet();
+        for (int i = 0; i < groupFeatureKeys.length; i++) {
+            String key = groupFeatureKeys[i];
+            page.choices.put(key, groupFeatureNames[i]);
+            if (isEnabled(groupId, key)) page.enabledFeatures.add(key);
+        }
         page.neutralLabel = "名单与投票";
         page.neutralAction = "lists";
         page.negativeLabel = "停用群管";
@@ -1832,8 +1833,10 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
         page.positiveLabel = "完成";
     } else if ("lists".equals(action)) {
         page.title = "名单与投票\n" + menu.groupLabel;
-        page.labels = new String[]{"禁言名单", "本群黑名单", "全局代管名单", "当前投票"};
-        page.actions = new String[]{"/mute list", "/ban list", "/admin list", "/vote status"};
+        page.choices.put("/mute list", "禁言名单");
+        page.choices.put("/ban list", "本群黑名单");
+        page.choices.put("/admin list", "全局代管名单");
+        page.choices.put("/vote status", "当前投票");
         page.negativeLabel = "返回";
         page.back = "home";
     } else if ("disable".equals(action)) {
@@ -1846,13 +1849,17 @@ public MenuPage buildMenuPage(GroupMenu menu, String action) {
     } else if ("member".equals(action)) {
         String name = getMemberDisplayName(groupId, target);
         page.title = "管理 " + (target.equals(name) ? target : name + "（" + target + "）") + "\n" + menu.groupLabel;
-        page.labels = new String[]{"禁言…", "解除禁言", "踢出本群…", "踢出并拉黑…"};
-        page.actions = new String[]{"duration", "/unmute " + target, "kick", "ban"};
+        page.choices.put("duration", "禁言…");
+        page.choices.put("/unmute " + target, "解除禁言");
+        page.choices.put("kick", "踢出本群…");
+        page.choices.put("ban", "踢出并拉黑…");
     } else if ("duration".equals(action)) {
         page.title = "禁言时长 · " + target + "\n" + menu.groupLabel;
-        page.labels = new String[]{"10 分钟", "1 小时", "1 天", "7 天"};
         String mute = "/mute " + target + " ";
-        page.actions = new String[]{mute + "10m", mute + "1h", mute + "1d", mute + "7d"};
+        page.choices.put(mute + "10m", "10 分钟");
+        page.choices.put(mute + "1h", "1 小时");
+        page.choices.put(mute + "1d", "1 天");
+        page.choices.put(mute + "7d", "7 天");
         page.negativeLabel = "返回";
         page.back = "member";
     } else if ("kick".equals(action) || "ban".equals(action)) {
@@ -1891,17 +1898,27 @@ public void showMenuPage(GroupMenu menu, MenuPage page) {
         }
         Object builder = new AlertDialog.Builder(menu.activity);
         builder.setTitle(page.title);
-        if (page.checked != null) {
-            builder.setMultiChoiceItems(page.labels, page.checked, new DialogInterface.OnMultiChoiceClickListener() {
-                public void onClick(DialogInterface dialog, int index, boolean on) {
-                    selectMenuAction(menu, dialog, "/toggle " + page.actions[index] + (on ? " on" : " off"));
-                }
-            });
-        } else if (page.labels != null) {
-            builder.setItems(page.labels, new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface dialog, int index) { selectMenuAction(menu, dialog, page.actions[index]); }
-            });
-        } else builder.setMessage(page.message);
+        if (page.choices.isEmpty()) {
+            builder.setMessage(page.message);
+        } else {
+            List actions = new ArrayList(page.choices.keySet());
+            String[] labels = new String[actions.size()];
+            for (int i = 0; i < labels.length; i++) labels[i] = (String) page.choices.get(actions.get(i));
+            if (page.enabledFeatures != null) {
+                // QFun 在初始化脚本类的 boolean[] 字段时可能报错。只在传给 Android 控件时创建数组。
+                boolean[] initialChecks = new boolean[labels.length];
+                for (int i = 0; i < labels.length; i++) initialChecks[i] = page.enabledFeatures.contains(actions.get(i));
+                builder.setMultiChoiceItems(labels, initialChecks, new DialogInterface.OnMultiChoiceClickListener() {
+                    public void onClick(DialogInterface dialog, int index, boolean on) {
+                        selectMenuAction(menu, dialog, "/toggle " + actions.get(index) + (on ? " on" : " off"));
+                    }
+                });
+            } else {
+                builder.setItems(labels, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int index) { selectMenuAction(menu, dialog, (String) actions.get(index)); }
+                });
+            }
+        }
         builder.setNegativeButton(page.negativeLabel, menuButton(menu, page.back));
         if (page.positiveLabel != null) builder.setPositiveButton(page.positiveLabel, menuButton(menu, page.positiveAction));
         if (page.neutralLabel != null) builder.setNeutralButton(page.neutralLabel, menuButton(menu, page.neutralAction));
