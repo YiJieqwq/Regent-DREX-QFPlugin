@@ -1,11 +1,15 @@
-Regent-DREX v1.5.1
+Regent-DREX v1.6.0
 
 基于 DREX 指令路由的 QQ 群管系统，与墨鸦 Strata 同源。
 
 项目链接: https://github.com/YiJieqwq/Regent-DREX-QFPlugin
 基于MIT协议开源
 
-## 新增功能
+## 群管菜单
+在 QQ 群聊打开 QFun 悬浮窗，点「群管菜单」可启用本群群管，勾选或取消五项功能开关。点「名单与投票」可查看禁言名单、本群黑名单、全局代管名单及当前投票。
+长按一条群消息，点「管理此成员」可对发送者禁言、解禁、踢出或拉黑。菜单操作使用宿主身份，结果显示在本机。
+
+## 投票
 /toggle vote on|off  开启或关闭本群投票，默认关闭。关闭时立即取消当前投票。
 /vote mute @someone <时间> <理由>  投票禁言
 /vote kick/ban/fban @someone 理由  投票踢出

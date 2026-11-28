@@ -15,8 +15,14 @@ Each action reply includes a blue, clickable mention.
 ### Installation
 
 1. Extract the CI bundle into the QFun plugin directory
-2. Send `/on` in the target group to enable group administration
+2. In the target group, open QFun’s floating menu and select **群管菜单 → 启用群管**, or send `/on`
 3. Start using the commands
+
+### Group menu
+
+Select **群管菜单** in QFun’s floating menu in a group chat. The dialog shows the group name and number. Each checkbox immediately saves a feature setting for that group. Select **名单与投票** to view current mutes, the group blacklist, the global delegate list, or the current vote.
+
+Long-press a group message and select **管理此成员** to mute its sender for a preset duration, unmute them, kick them, or kick and blacklist them. The confirmation for removal shows the group and QQ account numbers. Menu actions use the host account’s permissions and display results on the local device.
 
 ### Basic Setup
 
