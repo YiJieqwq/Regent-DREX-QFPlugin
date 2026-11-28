@@ -67,12 +67,16 @@ Each action reply includes a blue, clickable mention.
 | User | `@someone` or a UIN | `/kick @Alice` or `/kick 123456` |
 | Reason | Any text, placed last | `/kick @Alice advertising` |
 
+Commands that act on multiple members accept consecutive targets. Use `--` when a reason starts with a mention or QQ number. For example, `/kick @Alice -- @Bob confirmed the report` only kicks Alice.
+
+Each group can have one active vote. Its initiator or an administrator can use `/vote cancel` before starting another. Changes to the vote count or timeout apply to the next vote.
+
 ## Feature Toggles
 
 | Feature | Description | Example |
 |--------|------|------|
 | `muteonat` | Mute someone for mentioning the bot | `/toggle muteonat on` |
-| `autoban` | Auto-blacklist users who leave the group | `/toggle autoban on` |
+| `autoban` | Blacklist members who leave during an active individual mute | `/toggle autoban on` |
 | `selftitle` | Self-service titles | `/toggle selftitle off` |
 | `unmutedelegate` | Auto-unmute a muted delegate | `/toggle unmutedelegate on` |
 
@@ -112,8 +116,10 @@ Muted! User: Alice(123456) Duration: 30m Reason: spamming By: [atUin=789012]
 | Event | Behavior |
 |------|------|
 | User joins group | Checks the leave-blacklist and alliance ban list; kicks automatically on a hit |
-| User leaves group | When leave-blacklisting is on, adds the user to the blacklist |
+| User leaves group | When leave-blacklisting is on, adds members whose individual mute is still active to this group’s blacklist |
 | User gets muted | When auto-unmute-delegates is on, unmutes a delegate who was muted |
+
+Automatic unmuting uses the host QQ account’s group permissions and applies to individual mutes. The plugin checks QQ’s mute list and retries up to twice after the initial request. It also checks existing mutes when the feature or group administration is enabled, when the plugin reloads, and when the host enters the group chat. If it cannot confirm the result, search the plugin’s `log.txt` for `自动解禁未确认` to see the group, member, and available diagnostics.
 
 ## Storage Layout
 

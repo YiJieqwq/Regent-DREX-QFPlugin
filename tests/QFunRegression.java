@@ -1,0 +1,459 @@
+import bsh.Interpreter;
+import bsh.This;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+
+/*
+ * Run from the repository root with a JDK 11+ and these test-only JARs on CLASSPATH.
+ *   org.apache-extras.beanshell:bsh:2.0b6
+ *   com.vaadin.external.google:android-json:0.0.20131108.vaadin1
+ *   java --add-opens java.base/java.util=ALL-UNNAMED tests/QFunRegression.java
+ * The interpreter loads plugin/main.java directly. QQ operations are recorded by Host.
+ */
+public class QFunRegression {
+    static final String OWNER = "900001", DELEGATE = "900002", MEMBER = "900003";
+    static final String A = "800001", B = "800002";
+    static final String TARGET = "910001", REPORTER = "910002", OTHER = "910003";
+
+    public static class Msg {
+        public int type = 2;
+        public long msgId = 42;
+        public String msg, peerUin, userUin;
+        public List<String> atList;
+        public Map<String,String> atMap;
+    }
+    public static class Muted {
+        public String user, userName;
+        public long time;
+        Muted(String user, long seconds) { this.user = user; this.time = seconds; }
+    }
+    public static class Member {
+        public String role, uinName;
+        Member(String role) { this.role = role; }
+    }
+    public static class Host {
+        public List<String> calls = new CopyOnWriteArrayList<>();
+        public List<String> replies = new CopyOnWriteArrayList<>();
+        public List<String> errors = new CopyOnWriteArrayList<>();
+        public Map<String,List<Muted>> mutes = new ConcurrentHashMap<>();
+        public boolean muteListUnavailable;
+        public Member accountInGroup;
+        public volatile BiConsumer<String,String> onUnmute;
+        public Object getMemberInfo(String group, String uin) { return OWNER.equals(uin) ? accountInGroup : null; }
+        public List<?> getAllFriend() { return new LinkedList<>(); }
+        public List<Muted> getProhibitList(String group) {
+            if (muteListUnavailable) return null;
+            return new LinkedList<>(mutes.getOrDefault(group, Collections.emptyList()));
+        }
+        public void shutUp(String group, String target, long seconds) {
+            calls.add("mute " + group + " " + target + " " + seconds);
+            BiConsumer<String,String> action = onUnmute;
+            if (seconds == 0 && action != null) action.accept(group, target);
+        }
+        public void shutUpAll(String group, boolean on) { calls.add("all " + group + " " + on); }
+        public void kickGroup(String group, String target, boolean ban) { calls.add("kick " + group + " " + target + " " + ban); }
+        public void setGroupMemberTitle(String group, String target, String title) { calls.add("title " + target); }
+        public void sendReplyMsg(String group, long id, String content, int type) { replies.add(group + " " + content); }
+        public void sendMsg(String group, String content, int type) { replies.add(group + " " + content); }
+        public void log(String error) { errors.add(error); }
+    }
+    Path dataDirectory;
+    String source;
+    Interpreter interpreter;
+    This script;
+    Host host = new Host();
+    int checks;
+
+    void start() throws Exception {
+        interpreter = new Interpreter();
+        interpreter.set("pluginPath", dataDirectory.toString());
+        interpreter.set("myUin", OWNER);
+        interpreter.getNameSpace().importObject(host);
+        interpreter.source(source);
+        script = (This) interpreter.eval("this");
+    }
+    Object call(String name, Object... args) throws Exception { return script.invokeMethod(name, args); }
+    void message(String group, String sender, String text, List<String> mentions, Map<String,String> labels) throws Exception {
+        Msg m = new Msg();
+        m.peerUin = group; m.userUin = sender; m.msg = text; m.atList = mentions; m.atMap = labels;
+        call("onMsg", m);
+    }
+    void post(String group, String sender, String text) throws Exception { message(group, sender, text, null, null); }
+    void command(String text) throws Exception { post(A, OWNER, text); }
+    String last() { return host.replies.get(host.replies.size() - 1); }
+    void check(boolean condition, String name) {
+        if (!condition) throw new AssertionError(name + "\ncalls=" + host.calls + "\nlast=" + (host.replies.isEmpty() ? "empty" : last()) + "\nerrors=" + host.errors);
+        checks++;
+    }
+    void effects(String... expected) {
+        check(host.calls.equals(Arrays.asList(expected)), "expected effects " + Arrays.toString(expected));
+        host.calls.clear();
+    }
+    boolean banned(String group, String user) throws Exception {
+        Path path = dataDirectory.resolve("config/banlist/" + group + ".txt");
+        return Files.exists(path) && Files.readAllLines(path).contains(user);
+    }
+    TimerTask timer(String group) throws Exception {
+        return (TimerTask) interpreter.eval("getGroupState(\"" + group + "\").vote.timeoutTask");
+    }
+
+    void checkCommands() throws Exception {
+        command("/on");
+        command("/set mutetime 5");
+        check("5".equals(call("getGlobalConfig", "default_mute_time", "")), "single digit mutetime stored");
+        command("/set mutetime 86400");
+        check("86400".equals(call("getGlobalConfig", "default_mute_time", "")), "README mutetime stored");
+        for (String bad : Arrays.asList("0", "2592001", "86400 extra", "1.5", "abc")) {
+            command("/set mutetime " + bad);
+            check("86400".equals(call("getGlobalConfig", "default_mute_time", "")), "invalid setting preserved value");
+        }
+        command("/mute all");
+        command("/unmute all");
+        effects("all " + A + " true", "all " + A + " false");
+
+        message(A, OWNER, "/kick " + TARGET + " 广告由 @值班员 举报", List.of(REPORTER), Map.of(REPORTER, "@值班员"));
+        effects("kick " + A + " " + TARGET + " false");
+        check(last().contains("理由: 广告由 @值班员 举报"), "plain and mentioned reason preserved");
+        message(A, OWNER, "/kick @小 明\u2005" + OTHER + " 重复发言 @值班员", List.of(TARGET, REPORTER), Map.of(TARGET, "小 明\u2005", REPORTER, "@值班员"));
+        effects("kick " + A + " " + TARGET + " false", "kick " + A + " " + OTHER + " false");
+        message(A, OWNER, "/mute [atUin=" + TARGET + "] 1h @值班员 核对", List.of(TARGET, REPORTER), Map.of(REPORTER, "值班员"));
+        effects("mute " + A + " " + TARGET + " 3600");
+        check(last().contains("理由: @值班员 核对"), "reason starts with a mention after time");
+        message(A, OWNER, "/kick @甲 @乙 广告", List.of(TARGET, OTHER), null);
+        effects("kick " + A + " " + TARGET + " false", "kick " + A + " " + OTHER + " false");
+        message(A, OWNER, "/kick @手写 原因 @值班员", List.of(REPORTER), null);
+        effects();
+        message(A, OWNER, "/kick @值班员 消息末尾才有真艾特@值班员", List.of(REPORTER), Map.of(REPORTER, "值班员"));
+        effects();
+        message(A, OWNER, "/kick @同名 广告由 @同名 举报", List.of(TARGET, REPORTER), Map.of(TARGET, "同名", REPORTER, "同名"));
+        effects("kick " + A + " " + TARGET + " false");
+        message(A, OWNER, "/kick " + TARGET + " -- @值班员 举报", List.of(REPORTER), Map.of(REPORTER, "值班员"));
+        effects("kick " + A + " " + TARGET + " false");
+        check(last().contains("理由: @值班员 举报"), "explicit beginning of reason");
+        message(A, OWNER, "/mute [atUin=" + TARGET + "][atUin=" + OTHER + "]30s 复核", List.of(TARGET, OTHER), null);
+        effects("mute " + A + " " + TARGET + " 30", "mute " + A + " " + OTHER + " 30");
+        command("/mute " + TARGET + " 49711d");
+        effects();
+        message(A, OWNER, "/fban " + TARGET + " 不当内容 @值班员", List.of(REPORTER), Map.of(REPORTER, "值班员"));
+        effects("kick " + A + " " + TARGET + " true");
+        check(Files.readAllLines(dataDirectory.resolve("config/fban_list.txt")).equals(List.of(TARGET + "|不当内容 @值班员")), "only target saved with full reason");
+        command("/unfban " + TARGET);
+        command("/admin add " + DELEGATE);
+        command("/toggle muteonat on");
+        command("/set mutetime 5");
+        for (String sender : List.of(MEMBER, DELEGATE, OWNER)) {
+            message(A, sender, "@机器人", List.of(OWNER), Map.of(OWNER, "机器人"));
+        }
+        effects("mute " + A + " " + MEMBER + " 5");
+    }
+
+    void checkMuteEvents() throws Exception {
+        command("/toggle unmutedelegate on");
+        host.mutes.put(A, List.of(new Muted("911001", 45)));
+        command("/toggle autoban on");
+        host.mutes.remove(A); // QQ may already have dropped the member by the leave callback
+        call("quitGroup", A, "911001");
+        check(banned(A, "911001"), "already muted before feature enabled");
+        call("quitGroup", A, "911002");
+        check(!banned(A, "911002"), "ordinary departure");
+        call("shutUpGroup", A, "911003", 60L, OWNER);
+        call("quitGroup", A, "911003");
+        call("quitGroup", A, "911003");
+        check(Collections.frequency(Files.readAllLines(dataDirectory.resolve("config/banlist/" + A + ".txt")), "911003") == 1, "muted departure and duplicate callback");
+        call("shutUpGroup", A, "911004", 60L, OWNER);
+        call("shutUpGroup", A, "911004", 0L, OWNER);
+        call("quitGroup", A, "911004");
+        check(!banned(A, "911004"), "unmuted departure");
+        host.mutes.put(A, List.of(new Muted("911010", 30), new Muted("911011", 30)));
+        call("quitGroup", A, "911010");
+        check(banned(A, "911010"), "live QQ list when an event is missing");
+        call("shutUpGroup", A, "911011", 0L, OWNER);
+        call("quitGroup", A, "911011");
+        call("quitGroup", A, "911011");
+        check(!banned(A, "911011"), "confirmed unmute overrides an older QQ list");
+        call("joinGroup", A, "911011");
+        call("quitGroup", A, "911011");
+        check(banned(A, "911011"), "new membership uses its current mute status");
+        host.mutes.remove(A);
+        call("shutUpGroup", A, "911005", 1L, OWNER);
+        Thread.sleep(1100);
+        call("quitGroup", A, "911005");
+        check(!banned(A, "911005"), "expired mute");
+        call("shutUpGroup", A, "0", 60L, OWNER);
+        call("quitGroup", A, "911006");
+        check(!banned(A, "911006"), "whole group mute does not mark individuals");
+        call("shutUpGroup", A, DELEGATE, 45L, OWNER);
+        effects("mute " + A + " " + DELEGATE + " 0");
+        call("shutUpGroup", A, DELEGATE, 0L, OWNER);
+        call("quitGroup", A, DELEGATE);
+        check(!banned(A, DELEGATE), "protected member departure");
+        call("joinGroup", A, "911003");
+        effects("kick " + A + " 911003 true");
+
+        call("shutUpGroup", A, "911007", 45L, OWNER);
+        command("/off");
+        call("quitGroup", A, "911007");
+        call("joinGroup", A, "911003");
+        call("shutUpGroup", A, DELEGATE, 45L, OWNER);
+        effects();
+        check(!banned(A, "911007"), "off suppresses departure blacklist");
+        command("/off");
+        check(last().contains("无需重复禁用"), "repeat off");
+        command("/on");
+        call("quitGroup", A, "911007");
+        check(!banned(A, "911007"), "off clears old mute state");
+
+        call("shutUpGroup", A, "911008", 60L, OWNER);
+        command("/toggle autoban off");
+        call("quitGroup", A, "911008");
+        command("/toggle autoban on");
+        call("quitGroup", A, "911008");
+        check(!banned(A, "911008"), "toggle reset");
+        call("unLoadPlugin");
+        host.mutes.put(A, List.of(new Muted("911009", 45)));
+        start();
+        host.mutes.remove(A);
+        call("quitGroup", A, "911009");
+        check(banned(A, "911009"), "active mute restored on reload from QQ");
+        check(banned(A, "911003"), "existing blacklist survives reload");
+    }
+
+    TimerTask unmuteCheck() throws Exception {
+        Object group = call("getGroupState", A);
+        synchronized (group) {
+            String pending = "getGroupState(\"" + A + "\").pendingUnmutes.get(\"" + DELEGATE + "\")";
+            return (TimerTask) interpreter.eval(pending + " == null ? null : " + pending + ".check");
+        }
+    }
+
+    void advanceUnmuteCheck() throws Exception {
+        TimerTask check = unmuteCheck();
+        if (check == null) throw new AssertionError("no pending delegate unmute check");
+        check.cancel();
+        check.run();
+    }
+
+    void checkDelegateUnmute() throws Exception {
+        String unmute = "mute " + A + " " + DELEGATE + " 0";
+        List<Muted> bothMuted = List.of(new Muted(DELEGATE, 300), new Muted(MEMBER, 300));
+        command("/toggle unmutedelegate on");
+
+        // The host silently ignores the first request. Use the real scheduled check to recover.
+        host.mutes.put(A, bothMuted);
+        CountDownLatch released = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        host.onUnmute = (group, user) -> {
+            if (attempts.incrementAndGet() == 2) {
+                host.mutes.put(group, List.of(new Muted(MEMBER, 300)));
+                released.countDown();
+            }
+        };
+        call("shutUpGroup", A, DELEGATE, 300L, OWNER);
+        call("shutUpGroup", A, DELEGATE, 300L, OWNER);
+        check(released.await(5, TimeUnit.SECONDS), "silent unmute failure recovered");
+        check(host.mutes.get(A).stream().noneMatch(m -> DELEGATE.equals(m.user)), "delegate actually unmuted");
+        effects(unmute, unmute);
+        advanceUnmuteCheck();
+        advanceUnmuteCheck();
+        check(unmuteCheck() == null, "confirmed from live list without an unmute event");
+        host.onUnmute = null;
+
+        // A mute event can arrive before the host's list includes that member.
+        call("shutUpGroup", A, DELEGATE, 90L, OWNER);
+        advanceUnmuteCheck();
+        check(unmuteCheck() != null, "one early empty result is inconclusive");
+        host.mutes.put(A, bothMuted);
+        advanceUnmuteCheck();
+        effects(unmute, unmute);
+        TimerTask previousMute = unmuteCheck();
+        call("shutUpGroup", A, DELEGATE, 0L, OWNER);
+        call("shutUpGroup", A, DELEGATE, 90L, OWNER);
+        previousMute.run();
+        effects(unmute);
+        command("/admin rm " + DELEGATE);
+        advanceUnmuteCheck();
+        check(unmuteCheck() == null, "removed delegate is no longer retried");
+        effects();
+        command("/admin add " + DELEGATE);
+
+        // On a permanently denied request, stop after the budget and report the observed state.
+        host.accountInGroup = new Member("MEMBER");
+        host.onUnmute = (group, user) -> { throw new IllegalStateException("simulated refusal"); };
+        host.muteListUnavailable = true;
+        call("shutUpGroup", A, DELEGATE, 300L, OWNER);
+        advanceUnmuteCheck();
+        host.muteListUnavailable = false;
+        advanceUnmuteCheck();
+        advanceUnmuteCheck();
+        effects(unmute, unmute, unmute);
+        check(unmuteCheck() == null, "permanent failure terminates");
+        check(host.errors.size() == 1 && host.errors.get(0).contains(A) && host.errors.get(0).contains(DELEGATE)
+                && host.errors.get(0).contains("QQ 仍列为禁言") && host.errors.get(0).contains("MEMBER")
+                && host.errors.get(0).contains("simulated refusal"), "single diagnostic for confirmed failure");
+        host.errors.clear();
+        host.accountInGroup = null;
+        host.onUnmute = null;
+
+        host.muteListUnavailable = true;
+        call("shutUpGroup", A, DELEGATE, 300L, OWNER);
+        for (int check = 0; check < 3; check++) advanceUnmuteCheck();
+        effects(unmute, unmute, unmute);
+        check(host.errors.size() == 1 && host.errors.get(0).contains("无法读取禁言名单"),
+                "unavailable list never reported as confirmed");
+        host.errors.clear();
+        host.muteListUnavailable = false;
+
+        command("/toggle unmutedelegate off");
+        command("/toggle unmutedelegate on");
+        effects(unmute);
+        TimerTask beforeOff = unmuteCheck();
+        command("/off");
+        beforeOff.run();
+        effects();
+        command("/on");
+        effects(unmute);
+        TimerTask beforeLeave = unmuteCheck();
+        call("quitGroup", A, DELEGATE);
+        beforeLeave.run();
+        effects();
+
+        call("unLoadPlugin");
+        start();
+        effects(unmute);
+        TimerTask beforeDisable = unmuteCheck();
+        command("/toggle unmutedelegate off");
+        beforeDisable.run();
+        effects();
+        host.mutes.remove(A);
+        command("/toggle unmutedelegate on");
+        host.mutes.put(A, bothMuted);  // missed mute callback recovered on group chat entry
+        call("chatInterface", 1, A, "private");
+        effects();
+        call("chatInterface", 2, A, "group");
+        call("chatInterface", 2, A, "group");
+        effects(unmute);
+        TimerTask beforeUnload = unmuteCheck();
+        call("unLoadPlugin");
+        beforeUnload.run();
+        effects();
+        host.mutes.remove(A);
+        start();
+
+        // Some hosts can deliver the zero-duration acknowledgement inside shutUp().
+        host.onUnmute = (group, user) -> {
+            try { call("shutUpGroup", group, user, 0L, OWNER); }
+            catch (Exception e) { throw new RuntimeException(e); }
+        };
+        call("shutUpGroup", A, DELEGATE, 90L, OWNER);
+        effects(unmute);
+        check(unmuteCheck() == null, "synchronous acknowledgement schedules no retry");
+        host.onUnmute = null;
+    }
+
+    void checkGroupIsolation() throws Exception {
+        String disabled = "800003";
+        post(B, OWNER, "/on");
+        post(B, OWNER, "/alliance add");
+        post(disabled, OWNER, "/on");
+        post(disabled, OWNER, "/alliance add");
+        post(disabled, OWNER, "/off");
+        command("/fban " + TARGET + " 联盟测试");
+        long deadline = System.currentTimeMillis() + 3000;
+        String call = "kick " + B + " " + TARGET + " true";
+        while (!host.calls.contains(call) && System.currentTimeMillis() < deadline) Thread.sleep(20);
+        Thread.sleep(370);
+        effects("kick " + A + " " + TARGET + " true", call);
+        call("joinGroup", disabled, TARGET);
+        effects();
+        command("/unfban " + TARGET);
+        post(B, OWNER, "/toggle autoban on");
+        call("shutUpGroup", A, "922222", 120L, OWNER);
+        call("quitGroup", B, "922222");
+        check(!banned(B, "922222"), "a mute in another group does not blacklist");
+        call("quitGroup", A, "922222");
+        check(banned(A, "922222"), "mute tracked separately per group");
+    }
+
+    void checkVotes() throws Exception {
+        command("/vote set count 3");
+        command("/vote set timeout 10");
+        command("/vote mute " + TARGET + " 30s cancel");
+        TimerTask old = timer(A);
+        check(last().contains("理由: cancel"), "vote reason cannot cancel vote");
+        command("/vote mute " + OTHER);
+        check(timer(A) == old, "malformed vote preserves existing session");
+        command("/vote kick " + OTHER);
+        check(timer(A) == old, "other proposal preserves active vote");
+        command("/vote cancel");
+        command("/vote set timeout 60");
+        command("/vote mute " + OTHER + " 15s");
+        TimerTask replacement = timer(A);
+        old.run();
+        check(timer(A) == replacement, "late callback did not cancel replacement");
+        command("/vote set count 2");
+        post(A, MEMBER, "/yes");
+        check(last().contains("2/3"), "vote keeps original threshold");
+        effects();
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (String voter : List.of("912001", "912002", "912003"))
+                futures.add(pool.submit(() -> { post(A, voter, "/yes"); return null; }));
+            for (Future<?> future : futures) future.get(6, TimeUnit.SECONDS);
+        } finally { pool.shutdownNow(); }
+        effects("mute " + A + " " + OTHER + " 15");
+        replacement.run();
+        command("/vote status");
+        check(last().contains("没有进行中的投票"), "no state after completion");
+
+        post(B, OWNER, "/on");
+        post(B, OWNER, "/vote set timeout 10");
+        post(B, OWNER, "/vote kick " + TARGET);
+        command("/vote set timeout 60");
+        command("/vote kick " + OTHER);
+        TimerTask activeA = timer(A);
+        long deadline = System.currentTimeMillis() + 14000;
+        while (host.replies.stream().noneMatch(line -> line.startsWith(B) && line.contains("已超时")) && System.currentTimeMillis() < deadline)
+            Thread.sleep(100);
+        check(host.replies.stream().anyMatch(line -> line.startsWith(B) && line.contains("已超时")), "real timeout");
+        check(timer(A) == activeA, "other group unaffected");
+        command("/off");
+        int replies = host.replies.size();
+        activeA.run();
+        post(A, MEMBER, "/yes");
+        check(host.replies.size() == replies, "off cancels pending vote");
+        effects();
+        command("/on");
+        command("/vote kick " + TARGET);
+        TimerTask unloaded = timer(A);
+        call("unLoadPlugin");
+        replies = host.replies.size();
+        unloaded.run();
+        check(host.replies.size() == replies, "no timer feedback after unload");
+    }
+    public static void main(String[] args) throws Exception {
+        QFunRegression tests = new QFunRegression();
+        tests.source = args.length == 0 ? "plugin/main.java" : args[0];
+        tests.dataDirectory = Files.createTempDirectory("qfun-regression-");
+        try {
+            tests.start();
+            tests.checkCommands();
+            tests.checkMuteEvents();
+            tests.checkDelegateUnmute();
+            tests.checkGroupIsolation();
+            tests.checkVotes();
+            tests.check(tests.host.errors.isEmpty(), "unexpected host errors");
+            System.out.println(tests.checks + " QFun regression checks passed");
+        } finally {
+            if (tests.script != null) tests.call("unLoadPlugin");
+            try (java.util.stream.Stream<Path> paths = Files.walk(tests.dataDirectory)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList())) {
+                    Files.deleteIfExists(path);
+                }
+            }
+        }
+    }
+}
