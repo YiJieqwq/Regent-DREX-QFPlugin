@@ -73,6 +73,12 @@ public boolean containsLine(File f, String target) {
     return lines.contains(target);
 }
 
+public synchronized boolean addUniqueLine(File f, String target) {
+    if (containsLine(f, target)) return false;
+    appendLine(f, target);
+    return containsLine(f, target);
+}
+
 // ==================== 文件路径 ====================
 String getConfigDir() { return pluginPath + "/config"; }
 
@@ -152,10 +158,29 @@ public String removalBlockReason(String groupId, String target) {
     return "无法确认成员 " + target + " 在本群的身份";
 }
 
-public void removeGroupMember(String groupId, String target, boolean blacklist) {
+public void removeGroupMember(String groupId, String target, boolean blacklist, String operatorUin) {
     String reason = removalBlockReason(groupId, target);
     if (reason != null) throw new IllegalStateException(reason);
+    if (pluginStopped || !isSessionEnabled(groupId)) throw new IllegalStateException("本群群管已停用");
+    if (isProtected(groupId, target, operatorUin)) throw new IllegalStateException("目标成员受保护");
+    // 投票通过的操作由投票功能授权，直接指令还须核对执行人的当前权限。
+    if (operatorUin == null) {
+        if (!isEnabled(groupId, "vote")) throw new IllegalStateException("本群投票已关闭");
+    } else if (!canOperate(groupId, operatorUin, target)) throw new IllegalStateException("权限不足");
     kickGroup(groupId, target, blacklist);
+}
+
+public boolean listedForRemoval(String groupId, String target, boolean includeGroupList) {
+    if (pluginStopped || !isSessionEnabled(groupId) || isProtected(groupId, target, myUin)) return false;
+    return (includeGroupList && isEnabled(groupId, "autoban") && containsLine(getBanFile(groupId), target))
+        || (isAllianceGroup(groupId) && isFbanUser(target));
+}
+
+public void removeListedMember(String groupId, String target, boolean includeGroupList) {
+    if (!listedForRemoval(groupId, target, includeGroupList)) return;
+    String reason = removalBlockReason(groupId, target);
+    if (reason != null) throw new IllegalStateException(reason);
+    if (listedForRemoval(groupId, target, includeGroupList)) kickGroup(groupId, target, true);
 }
 
 // ==================== 群组设置 (key-value) ====================
@@ -250,8 +275,7 @@ public synchronized void setGlobalConfig(String key, String value) {
 
 // ==================== 联盟管理 ====================
 public void addAllianceGroup(String groupId) {
-    File f = getAllianceFile();
-    if (!containsLine(f, groupId)) appendLine(f, groupId);
+    addUniqueLine(getAllianceFile(), groupId);
 }
 
 public void removeAllianceGroup(String groupId) {
@@ -276,12 +300,7 @@ public void applyAllianceBan(String origin, String target) {
                 if (pluginStopped) return;
                 if (groupId == null || groupId.equals(origin)) continue;
                 try {
-                    GroupState state = getGroupState(groupId);
-                    synchronized (state) {
-                        if (pluginStopped || !isSessionEnabled(groupId) || !isAllianceGroup(groupId)
-                                || isProtected(groupId, target, myUin) || !isFbanUser(target)) continue;
-                        removeGroupMember(groupId, target, true);
-                    }
+                    removeListedMember(groupId, target, false);
                     Thread.sleep(200);
                 } catch (InterruptedException e) { return; }
                 catch (Exception e) { log("联盟封禁未执行 群=" + groupId + " 成员=" + target + " " + e); }
@@ -381,6 +400,7 @@ public String getCurrentTime() {
 }
 
 public void sendFeedback(String groupId, String content) {
+    if (pluginStopped) return;
     try {
         sendMsg(groupId, content, 2);
     } catch (Exception e) { log("sendFeedbackError: " + e); }
@@ -392,6 +412,7 @@ class CommandReply {
 }
 
 public void sendReplyFeedback(String groupId, CommandReply reply, String content) {
+    if (pluginStopped) return;
     if (reply.local != null) {
         if (reply.local.length() > 0) reply.local.append("\n");
         reply.local.append(content);
@@ -452,8 +473,24 @@ public String normalizeArguments(String text) {
     return text.replaceAll("[\\s\\p{Z}]+", " ").trim();
 }
 
+// 只有 atList 时，/mute 用下一个艾特或时长确认多词昵称的结尾。
+public String muteMentionText(String rest, String word) {
+    int end = word.length();
+    while (end < rest.length()) {
+        int nextEnd = rest.indexOf(' ', end + 1);
+        if (nextEnd < 0) nextEnd = rest.length();
+        String next = rest.substring(end + 1, nextEnd);
+        if (next.startsWith("@") || next.regionMatches(true, 0, "[atUin=", 0, 7)
+                || next.matches("(?i)\\d+[smhd]")) return rest.substring(0, end);
+        // 数字可能是昵称的一部分或另一个 QQ 号；不要猜测边界。
+        if (next.matches("\\d{4,12}") || next.equals("--") || mentionMarkers.matcher(next).find()) break;
+        end = nextEnd;
+    }
+    return null;
+}
+
 // atMap 的显示名可能有空格或重名。只有能定位到当前位置的艾特才可成为目标。
-public String[] readMention(String rest, String word, String arguments, Map atMap, String orderedUin) {
+public String[] readMention(String rest, String word, String arguments, Map atMap, String orderedUin, boolean muteCommand) {
     if (rest.regionMatches(true, 0, "[atUin=", 0, 7)) {
         int end = rest.indexOf(']');
         if (end > 7) {
@@ -487,7 +524,9 @@ public String[] readMention(String rest, String word, String arguments, Map atMa
     // 没有显示名映射时，仅在文本艾特与 atList 能逐一对应时按出现顺序取号。
     if (matches.isEmpty() && orderedUin != null && orderedUin.matches("\\d{4,12}")
             && (atMap == null || atMap.get(orderedUin) == null)) {
-        return new String[] {orderedUin, word};
+        if (mentionMarkers.matcher(word.substring(1)).find()) return null;
+        String label = muteCommand ? muteMentionText(rest, word) : word;
+        if (label != null) return new String[] {orderedUin, label};
     }
     return null;
 }
@@ -515,15 +554,23 @@ public CommandArgs parseCommand(String text, List atList, Map atMap) {
     String arguments = rest;
     Matcher mentions = mentionMarkers.matcher(arguments);
     int mentionCount = 0;
-    while (mentions.find()) mentionCount++;
-    boolean ordered = atList != null && mentionCount == atList.size();
+    boolean ordered = atList != null;
+    while (mentions.find()) {
+        String marker = mentions.group();
+        if (ordered && marker.startsWith("[")) {
+            String explicitUin = marker.substring(7, marker.length() - 1);
+            ordered = mentionCount < atList.size() && explicitUin.equals(String.valueOf(atList.get(mentionCount)));
+        }
+        mentionCount++;
+    }
+    ordered = ordered && mentionCount == atList.size();
     int mentionIndex = 0;
     while (!rest.isEmpty()) {
         String word = rest.split(" ", 2)[0];
         String uin = word;
         if (!word.matches("\\d{4,12}")) {
             String orderedUin = ordered && mentionIndex < mentionCount ? String.valueOf(atList.get(mentionIndex)) : null;
-            String[] mention = readMention(rest, word, arguments, atMap, orderedUin);
+            String[] mention = readMention(rest, word, arguments, atMap, orderedUin, command.equals("/mute"));
             if (mention == null) {
                 // 无法核实的目标不能导致一条多目标指令只执行一半。
                 if (word.startsWith("@") || word.toLowerCase(Locale.ROOT).startsWith("[atuin=")) args.targets.clear();
@@ -572,27 +619,110 @@ class PendingUnmute {
     int attempts;
     long muteUntil;
     boolean previouslyAbsent;
+    boolean checkHostRole;  // 冷却期后再次尝试时检查宿主身份
     String lastError;
     TimerTask check;
 }
 
 class GroupState {
+    int runningModerationJobs;  // 由 moderationJobs 的锁保护
+    Queue waitingModerationJobs = new ArrayDeque();
     VoteSession vote;
+    long voteRevision;
     Map mutedUntil = new HashMap();  // UIN -> 到期毫秒时间戳，0 表示已收到解禁事件
     boolean muteListLoaded;
+    boolean refreshRunning;
+    boolean refreshRequested;
+    boolean refreshDelegates;
+    Map pendingDepartures = new HashMap();  // 只在某次退群读取 QQ 名单期间保留标记
     Map pendingUnmutes = new HashMap();  // UIN -> 正在等待 QQ 确认的个人解禁
     Map unmuteRetryAfter = new HashMap();  // UIN -> 名单补查可再次提交请求的时间
     TimerTask delegateScan;
+    long muteRevision;  // 名单查询期间若收到更新，丢弃较早的补查结果
     long lastChatUnmuteScan;
 }
 
 Map groupStates = new HashMap();
-Timer voteTimer = new Timer(true);
-Timer unmuteTimer = new Timer("Regent-DREX-unmute", true);
-Timer muteListTimer = new Timer("Regent-DREX-mute-list", true);
 long delegateScanIntervalMs = 10000L;
 long unmuteCooldownMs = 60000L;
 volatile boolean pluginStopped = false;
+
+class ModerationJob implements Runnable {
+    GroupState group;
+    TimerTask task;
+    long periodMs;
+    Runnable next;
+    public void run() { runModerationJob(this); }
+}
+
+Map moderationJobs = new HashMap();
+ThreadFactory moderationThreads = new ThreadFactory() {
+    public Thread newThread(Runnable runnable) {
+        Thread thread = new Thread(runnable, "Regent-DREX-moderation");
+        thread.setDaemon(true);
+        return thread;
+    }
+};
+ScheduledThreadPoolExecutor moderationClock = new ScheduledThreadPoolExecutor(6, moderationThreads);
+moderationClock.setKeepAliveTime(30L, TimeUnit.SECONDS);
+moderationClock.allowCoreThreadTimeOut(true);
+
+public boolean scheduleModerationTask(GroupState group, TimerTask task, long delayMs, long periodMs) {
+    synchronized (moderationJobs) {
+        if (pluginStopped) return false;
+        ModerationJob job = new ModerationJob();
+        job.group = group;
+        job.task = task;
+        job.periodMs = periodMs;
+        moderationJobs.put(task, job);
+        job.next = moderationClock.schedule((Runnable) job, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+        return true;
+    }
+}
+
+public void runModerationJob(ModerationJob job) {
+    GroupState group = job.group;
+    synchronized (moderationJobs) {
+        if (pluginStopped || moderationJobs.get(job.task) != job) return;
+        // 即使本群的多个 QQ 查询一直没有返回，也给别群留下执行线程。
+        if (group.runningModerationJobs >= 2) {
+            job.next = null;
+            group.waitingModerationJobs.add(job);
+            return;
+        }
+        group.runningModerationJobs++;
+    }
+    try {
+        job.task.run();
+    } catch (Exception e) {
+        log("群管定时任务异常 " + e);
+    } finally {
+        synchronized (moderationJobs) {
+            group.runningModerationJobs--;
+            if (moderationJobs.get(job.task) == job) {
+                if (job.periodMs > 0L && !pluginStopped) {
+                    job.next = moderationClock.schedule((Runnable) job, job.periodMs, TimeUnit.MILLISECONDS);
+                } else moderationJobs.remove(job.task);
+            }
+            if (!pluginStopped && !group.waitingModerationJobs.isEmpty()) {
+                ModerationJob waiting = (ModerationJob) group.waitingModerationJobs.remove();
+                waiting.next = moderationClock.schedule((Runnable) waiting, 0L, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+}
+
+public void cancelModerationTask(TimerTask task) {
+    if (task == null) return;
+    synchronized (moderationJobs) {
+        ModerationJob job = (ModerationJob) moderationJobs.remove(task);
+        if (job != null) {
+            if (job.next != null) moderationClock.remove(job.next);
+            else job.group.waitingModerationJobs.remove(job);
+        }
+        task.cancel();
+    }
+}
 
 public GroupState getGroupState(String groupId) {
     synchronized (groupStates) {
@@ -650,6 +780,7 @@ Map commandHandlers = new HashMap();
             for (Object targetObj : args.targets) {
                 String target = (String) targetObj;
                 
+                if (pluginStopped || !isSessionEnabled(groupId)) return;
                 if (isProtected(groupId, target, operatorUin)) {
                     if (isOwner(target)) sendReplyFeedback(groupId, reply, "禁言失败: 不能禁言宿主");
                     else sendReplyFeedback(groupId, reply, "禁言失败: " + getMemberDisplayName(groupId, target) + " 是代管，受保护");
@@ -697,6 +828,7 @@ Map commandHandlers = new HashMap();
             
             for (Object targetObj : args.targets) {
                 String target = (String) targetObj;
+                if (pluginStopped || !isSessionEnabled(groupId) || !isOwnerOrDelegate(groupId, operatorUin)) return;
                 try {
                     shutUp(groupId, target, 0);
                     sendReplyFeedback(groupId, reply, "已解禁 " + getMemberDisplayName(groupId, target) + "(" + target + ") 执行人: [atUin="+ operatorUin + "]");
@@ -731,7 +863,7 @@ Map commandHandlers = new HashMap();
                 }
                 
                 try {
-                    removeGroupMember(groupId, target, false);
+                    removeGroupMember(groupId, target, false, operatorUin);
                     String fb = "已踢出 " + getMemberDisplayName(groupId, target) + "(" + target + ")";
                     if (args.reason != null && !args.reason.isEmpty()) fb += " 理由: " + args.reason;
                     fb += " 执行人:[atUin=" + operatorUin + "]";
@@ -784,8 +916,8 @@ Map commandHandlers = new HashMap();
                 }
                 
                 try {
-                    removeGroupMember(groupId, target, true);
-                    appendLine(getBanFile(groupId), target);
+                    removeGroupMember(groupId, target, true, operatorUin);
+                    addUniqueLine(getBanFile(groupId), target);
                     String fb = "踢黑成功! 用户: " + getMemberDisplayName(groupId, target) + "(" + target + ")";
                     if (args.reason != null && !args.reason.isEmpty()) fb += " 理由: " + args.reason;
                     fb += " 执行人:[atUin=" + operatorUin + "]";
@@ -841,17 +973,19 @@ Map commandHandlers = new HashMap();
             
             File f = getDelegateFile();
             for (Object targetObj : args.targets) {
+                if (pluginStopped || !isSessionEnabled(groupId)) return;
                 String target = (String) targetObj;
                 if (isOwner(target)) {
                     sendReplyFeedback(groupId, reply, "不能操作宿主"); continue;
                 }
                 
                 if ("add".equals(args.subCommand)) {
-                    if (containsLine(f, target)) {
+                    if (addUniqueLine(f, target)) {
+                        sendReplyFeedback(groupId, reply, "已添加代管: " + getMemberDisplayName(groupId, target) + "(" + target + ") 执行人: [atUin="+ operatorUin + "]");
+                    } else if (containsLine(f, target)) {
                         sendReplyFeedback(groupId, reply, getMemberDisplayName(groupId, target) + " 已经是代管了");
                     } else {
-                        appendLine(f, target);
-                        sendReplyFeedback(groupId, reply, "已添加代管: " + getMemberDisplayName(groupId, target) + "(" + target + ") 执行人: [atUin="+ operatorUin + "]");
+                        sendReplyFeedback(groupId, reply, "未能保存代管名单，请检查插件日志");
                     }
                 } else if ("rm".equals(args.subCommand)) {
                     if (containsLine(f, target)) {
@@ -911,7 +1045,7 @@ Map commandHandlers = new HashMap();
             
             // 踢出当前群
             try {
-                removeGroupMember(groupId, target, true);
+                removeGroupMember(groupId, target, true, operatorUin);
             } catch (Exception e) {
                 sendReplyFeedback(groupId, reply, "联盟封禁失败: " + e.getMessage());
                 return;
@@ -1017,16 +1151,7 @@ Map commandHandlers = new HashMap();
     commandHandlers.put("/on", new CommandHandler() {
         public void handle(String groupId, String operatorUin, CommandArgs args, CommandReply reply) {
             if (!isOwner(operatorUin)) return;
-            if (isSessionEnabled(groupId)) {
-                sendReplyFeedback(groupId, reply, "群管已启用，无需重复开启");
-                return;
-            }
-            appendLine(getEnabledFile(), groupId);
-            if (!isSessionEnabled(groupId)) {
-                sendReplyFeedback(groupId, reply, "未能保存本群启用状态，请检查插件日志"); return;
-            }
-            refreshMutedMembers(groupId, getGroupState(groupId), isEnabled(groupId, "unmutedelegate"));
-            sendReplyFeedback(groupId, reply, "群管已启用 执行人:[atUin=" + operatorUin + "]");
+            sendReplyFeedback(groupId, reply, changeSessionEnabled(groupId, true, operatorUin));
         }
     });
 
@@ -1034,20 +1159,7 @@ Map commandHandlers = new HashMap();
     commandHandlers.put("/off", new CommandHandler() {
         public void handle(String groupId, String operatorUin, CommandArgs args, CommandReply reply) {
             if (!isOwner(operatorUin)) return;
-            if (!isSessionEnabled(groupId)) {
-                sendReplyFeedback(groupId, reply, "群管未启用，无需重复禁用");
-                return;
-            }
-            removeLine(getEnabledFile(), groupId);
-            if (isSessionEnabled(groupId)) {
-                sendReplyFeedback(groupId, reply, "未能保存本群停用状态，请检查插件日志"); return;
-            }
-            GroupState state = getGroupState(groupId);
-            clearVote(state);
-            cancelGroupUnmutes(state);
-            state.mutedUntil.clear();
-            state.muteListLoaded = false;
-            sendReplyFeedback(groupId, reply, "群管已禁用 执行人:[atUin=" + operatorUin + "]");
+            sendReplyFeedback(groupId, reply, changeSessionEnabled(groupId, false, operatorUin));
         }
     });
     // ========== /vote ==========
@@ -1107,13 +1219,22 @@ public String voteTypeName(String type) {
     return "踢出";
 }
 
-// 以下投票状态的读写均持有对应群的 GroupState 锁。
+// 调用方持有本群的状态锁；关闭投票时也要废弃仍在查询成员资料的提案。
 public void clearVote(GroupState state) {
+    state.voteRevision++;
     if (state.vote != null) {
-        state.vote.timeoutTask.cancel();
+        cancelModerationTask(state.vote.timeoutTask);
         state.vote = null;
-        voteTimer.purge();
     }
+}
+
+public boolean votingEnabled(String groupId) {
+    return !pluginStopped && isSessionEnabled(groupId) && isEnabled(groupId, "vote");
+}
+
+public String voteTimeoutText(VoteSession v) {
+    return "❌ 投票未通过 [" + v.yesVoters.size() + "/" + v.required
+        + ", 已超时]\n目标: " + v.targetName + "(" + v.targetUin + ")";
 }
 
 public void expireVote(VoteSession expected) {
@@ -1122,40 +1243,51 @@ public void expireVote(VoteSession expected) {
     synchronized (state) {
         if (pluginStopped || state.vote != expected) return;
         clearVote(state);
-        if (isSessionEnabled(expected.groupId) && isEnabled(expected.groupId, "vote")) {
-            sendFeedback(expected.groupId, "❌ 投票未通过 [" + expected.yesVoters.size() + "/" + expected.required
-                + ", 已超时]\n目标: " + expected.targetName + "(" + expected.targetUin + ")");
-        }
+        if (!votingEnabled(expected.groupId)) return;
     }
+    sendFeedback(expected.groupId, voteTimeoutText(expected));
+}
+
+// 生成状态回执时在锁内读取票数和投票人，以免并发 /yes 改变结果。
+public String voteStatusText(VoteSession v) {
+    long remaining = Math.max(0L, v.deadline - System.currentTimeMillis() + 999L) / 1000L;
+    return "[投票] " + voteTypeName(v.type) + "投票\n" +
+        "发起人: [atUin=" + v.initiatorUin + "] (" + v.initiatorName + ")\n" +
+        "目标: " + v.targetName + "(" + v.targetUin + ")\n" +
+        "进度: [" + v.yesVoters.size() + "/" + v.required + "] " + formatYesVoters(v, v.groupId) +
+        "\n剩余: " + remaining + "秒";
 }
 
 public void handleVote(String groupId, String operatorUin, CommandArgs args, CommandReply reply) {
     GroupState state = getGroupState(groupId);
-    VoteSession current = state.vote;
-    if (current != null && System.currentTimeMillis() >= current.deadline) {
-        expireVote(current);
-        current = null;
-    }
     String type = args.subCommand;
-    if ("cancel".equals(type) || "status".equals(type)) {
-        if (current == null) {
-            sendReplyFeedback(groupId, reply, "当前没有进行中的投票"); return;
-        }
-        if ("cancel".equals(type)) {
-            if (!operatorUin.equals(current.initiatorUin) && !isOwnerOrDelegate(groupId, operatorUin)) {
-                sendReplyFeedback(groupId, reply, "仅发起人或管理员可取消投票"); return;
-            }
+    VoteSession expired = null;
+    VoteSession current;
+    String result = null;
+    long revision;
+    synchronized (state) {
+        if (!votingEnabled(groupId)) return;
+        current = state.vote;
+        if (current != null && System.currentTimeMillis() >= current.deadline) {
+            expired = current;
             clearVote(state);
-            sendReplyFeedback(groupId, reply, "投票已取消 执行人:[atUin=" + operatorUin + "]");
-        } else {
-            long remaining = Math.max(0L, current.deadline - System.currentTimeMillis() + 999L) / 1000L;
-            String fb = "[投票] " + voteTypeName(current.type) + "投票\n" +
-                "发起人: [atUin=" + current.initiatorUin + "] (" + current.initiatorName + ")\n" +
-                "目标: " + current.targetName + "(" + current.targetUin + ")\n" +
-                "进度: [" + current.yesVoters.size() + "/" + current.required + "] " + formatYesVoters(current, groupId) +
-                "\n剩余: " + remaining + "秒";
-            sendReplyFeedback(groupId, reply, fb);
+            current = null;
         }
+        if ("cancel".equals(type) || "status".equals(type)) {
+            if (current == null) result = "当前没有进行中的投票";
+            else if ("status".equals(type)) result = voteStatusText(current);
+            else if (!operatorUin.equals(current.initiatorUin) && !isOwnerOrDelegate(groupId, operatorUin)) {
+                result = "仅发起人或管理员可取消投票";
+            } else {
+                clearVote(state);
+                result = "投票已取消 执行人:[atUin=" + operatorUin + "]";
+            }
+        }
+        revision = state.voteRevision;
+    }
+    if (expired != null) sendFeedback(groupId, voteTimeoutText(expired));
+    if (result != null) {
+        sendReplyFeedback(groupId, reply, result);
         return;
     }
 
@@ -1197,14 +1329,24 @@ public void handleVote(String groupId, String operatorUin, CommandArgs args, Com
     v.yesVoters.add(operatorUin);
     v.required = getVoteRequired();
     int timeout = getVoteTimeout();
-    v.deadline = System.currentTimeMillis() + timeout * 1000L;
     v.timeoutTask = new TimerTask() {
         public void run() { expireVote(v); }
     };
-    synchronized (voteTimer) {
-        if (pluginStopped) return;
-        voteTimer.schedule(v.timeoutTask, new Date(v.deadline));
-        state.vote = v;
+    synchronized (state) {
+        if (!votingEnabled(groupId)) return;
+        if (state.vote != null) result = "本群已有投票进行中，请先结束或取消当前投票";
+        else if (state.voteRevision != revision) result = "本群投票状态已变更，请重新发起";
+        else if (isProtected(groupId, target, operatorUin)) result = "投票失败: 宿主和代管受保护";
+        else {
+            v.deadline = System.currentTimeMillis() + timeout * 1000L;
+            if (!scheduleModerationTask(state, v.timeoutTask, timeout * 1000L, 0L)) return;
+            state.vote = v;
+            state.voteRevision++;
+        }
+    }
+    if (result != null) {
+        sendReplyFeedback(groupId, reply, result);
+        return;
     }
 
     String fb = "[投票] [atUin=" + operatorUin + "] 发起" + voteTypeName(type) + "投票\n" +
@@ -1217,25 +1359,25 @@ public void handleVote(String groupId, String operatorUin, CommandArgs args, Com
 
 public void handleVoteYes(String groupId, String senderUin) {
     GroupState state = getGroupState(groupId);
-    VoteSession v = state.vote;
-    if (v == null) return;
-    if (System.currentTimeMillis() >= v.deadline) {
-        expireVote(v);
-        return;
-    }
-    if (senderUin.equals(v.targetUin) || !v.yesVoters.add(senderUin)) return;
-
-    int current = v.yesVoters.size();
-    if (current >= v.required) {
-        clearVote(state);
-        if (isProtected(groupId, v.targetUin, v.initiatorUin)) {
-            sendFeedback(groupId, "投票已结束，目标目前受保护");
-            return;
+    VoteSession v;
+    String feedback = null;
+    synchronized (state) {
+        if (!votingEnabled(groupId)) return;
+        v = state.vote;
+        if (v == null) return;
+        if (System.currentTimeMillis() >= v.deadline) {
+            clearVote(state);
+            feedback = voteTimeoutText(v);
+        } else {
+            if (senderUin.equals(v.targetUin) || !v.yesVoters.add(senderUin)) return;
+            int current = v.yesVoters.size();
+            if (current >= v.required) clearVote(state);
+            else feedback = "[投票] 进度: [" + current + "/" + v.required + "] " + formatYesVoters(v, groupId);
         }
-        executeVoteAction(v, groupId);
-    } else {
-        sendFeedback(groupId, "[投票] 进度: [" + current + "/" + v.required + "] " + formatYesVoters(v, groupId));
     }
+    if (feedback != null) sendFeedback(groupId, feedback);
+    else if (isProtected(groupId, v.targetUin, v.initiatorUin)) sendFeedback(groupId, "投票已结束，目标目前受保护");
+    else if (votingEnabled(groupId)) executeVoteAction(v, groupId);
 }
 
 public void executeVoteAction(VoteSession v, String groupId) {
@@ -1246,16 +1388,16 @@ public void executeVoteAction(VoteSession v, String groupId) {
             fb = "禁言成功! 用户: " + v.targetName + "(" + v.targetUin + ") 时长: " + v.timeStr;
             if (v.reason != null && !v.reason.isEmpty()) fb += " 理由: " + v.reason;
         } else if ("kick".equals(v.type)) {
-            removeGroupMember(groupId, v.targetUin, false);
+            removeGroupMember(groupId, v.targetUin, false, (String) null);
             fb = "已踢出 " + v.targetName + "(" + v.targetUin + ")";
             if (v.reason != null && !v.reason.isEmpty()) fb += " 理由: " + v.reason;
         } else if ("ban".equals(v.type)) {
-            removeGroupMember(groupId, v.targetUin, true);
-            appendLine(getBanFile(groupId), v.targetUin);
+            removeGroupMember(groupId, v.targetUin, true, (String) null);
+            addUniqueLine(getBanFile(groupId), v.targetUin);
             fb = "踢黑成功! 用户: " + v.targetName + "(" + v.targetUin + ")";
             if (v.reason != null && !v.reason.isEmpty()) fb += " 理由: " + v.reason;
         } else if ("fban".equals(v.type)) {
-            removeGroupMember(groupId, v.targetUin, true);
+            removeGroupMember(groupId, v.targetUin, true, (String) null);
             addFbanUser(v.targetUin, v.reason);
             
             applyAllianceBan(groupId, v.targetUin);
@@ -1321,32 +1463,61 @@ public Map readMutedMembers(String groupId) {
 }
 
 public void cancelDelegateUnmute(GroupState group, String userUin) {
+    group.muteRevision++;
     PendingUnmute pending = (PendingUnmute) group.pendingUnmutes.remove(userUin);
-    if (pending != null && pending.check != null) pending.check.cancel();
+    if (pending != null) cancelModerationTask(pending.check);
     group.unmuteRetryAfter.remove(userUin);
 }
 
 public void cancelGroupUnmutes(GroupState group) {
     if (group.delegateScan != null) {
-        group.delegateScan.cancel();
+        cancelModerationTask(group.delegateScan);
         group.delegateScan = null;
-        muteListTimer.purge();
     }
     for (Object uin : new ArrayList(group.pendingUnmutes.keySet())) {
         cancelDelegateUnmute(group, (String) uin);
     }
     group.unmuteRetryAfter.clear();
     group.lastChatUnmuteScan = 0L;
-    unmuteTimer.purge();
 }
 
-public void requestDelegateUnmute(PendingUnmute pending) {
-    if (pluginStopped) return;
-    pending.attempts++;
-    try {
-        shutUp(pending.groupId, pending.userUin, 0L);
-    } catch (Exception e) {
-        pending.lastError = e.toString();
+// 调用方先在群锁内登记请求，释放群锁后再访问 QQ。
+public void requestDelegateUnmutes(GroupState group, List requests) {
+    for (Object request : requests) requestDelegateUnmute(group, (PendingUnmute) request);
+}
+
+public void requestDelegateUnmute(GroupState group, PendingUnmute pending) {
+    if (pending == null) return;
+    boolean checkRole;
+    synchronized (group) {
+        if (pluginStopped || group.pendingUnmutes.get(pending.userUin) != pending) return;
+        checkRole = pending.checkHostRole;
+    }
+    String role = checkRole ? getMemberRole(pending.groupId, myUin) : null;
+    synchronized (group) {
+        if (pluginStopped || group.pendingUnmutes.get(pending.userUin) != pending) return;
+        if (!isSessionEnabled(pending.groupId) || !isEnabled(pending.groupId, "unmutedelegate")
+                || !isDelegate(pending.groupId, pending.userUin)) {
+            cancelDelegateUnmute(group, pending.userUin);
+            return;
+        }
+        if ("MEMBER".equals(role)) {
+            cancelDelegateUnmute(group, pending.userUin);
+            group.unmuteRetryAfter.put(pending.userUin, System.currentTimeMillis() + unmuteCooldownMs);
+            return;
+        }
+        pending.checkHostRole = false;
+        pending.attempts++;
+    }
+
+    String error = null;
+    try { shutUp(pending.groupId, pending.userUin, 0L); }
+    catch (Exception e) { error = e.toString(); }
+
+    synchronized (group) {
+        if (pluginStopped || group.pendingUnmutes.get(pending.userUin) != pending) return;
+        if (error != null) pending.lastError = error;
+        scheduleUnmuteCheck(group, pending);
     }
 }
 
@@ -1355,77 +1526,90 @@ public void scheduleUnmuteCheck(GroupState group, PendingUnmute pending) {
     if (group.pendingUnmutes.get(pending.userUin) != pending) return;
     TimerTask job = new TimerTask() {
         public void run() {
-            synchronized (group) {
-                if (pluginStopped || group.pendingUnmutes.get(pending.userUin) != pending) return;
-                try {
-                    verifyDelegateUnmute(group, pending);
-                } catch (Exception e) {
-                    cancelDelegateUnmute(group, pending.userUin);
-                    log("自动解禁核对异常 群=" + pending.groupId + " 成员=" + pending.userUin + " " + e);
+            try {
+                long muteUntil;
+                synchronized (group) {
+                    if (!isCurrentUnmuteCheck(group, pending, this)) return;
+                    muteUntil = pending.muteUntil;
                 }
+                Map active = readMutedMembers(pending.groupId);
+                verifyDelegateUnmute(group, pending, this, muteUntil, active);
+            } catch (Exception e) {
+                synchronized (group) {
+                    if (!isCurrentUnmuteCheck(group, pending, this)) return;
+                    cancelDelegateUnmute(group, pending.userUin);
+                }
+                log("自动解禁核对异常 群=" + pending.groupId + " 成员=" + pending.userUin + " " + e);
             }
         }
     };
-    synchronized (unmuteTimer) {
-        if (pluginStopped) return;
-        pending.check = job;
-        long delay = pending.previouslyAbsent ? 3000L : pending.attempts * 1000L;
-        unmuteTimer.schedule(job, delay);
-    }
+    long delay = pending.previouslyAbsent ? 3000L : pending.attempts * 1000L;
+    if (scheduleModerationTask(group, job, delay, 0L)) pending.check = job;
 }
 
-public void verifyDelegateUnmute(GroupState group, PendingUnmute pending) {
+public boolean isCurrentUnmuteCheck(GroupState group, PendingUnmute pending, TimerTask check) {
+    return !pluginStopped && group.pendingUnmutes.get(pending.userUin) == pending && pending.check == check;
+}
+
+public void verifyDelegateUnmute(GroupState group, PendingUnmute pending, TimerTask check, long muteUntil, Map active) {
     String groupId = pending.groupId;
     String uin = pending.userUin;
-    if (!isSessionEnabled(groupId) || !isEnabled(groupId, "unmutedelegate") || !isDelegate(groupId, uin)) {
-        cancelDelegateUnmute(group, uin);
-        return;
-    }
-    Map active = readMutedMembers(groupId);
-    if (pluginStopped || group.pendingUnmutes.get(uin) != pending) return;
-    if (active != null && !active.containsKey(uin)) {
-        // 名单可能晚于禁言事件更新，一次空结果不足以确认已经解禁。
-        if (pending.previouslyAbsent || System.currentTimeMillis() >= pending.muteUntil) {
+    String detail = null;
+    synchronized (group) {
+        if (!isCurrentUnmuteCheck(group, pending, check)) return;
+        if (!isSessionEnabled(groupId) || !isEnabled(groupId, "unmutedelegate") || !isDelegate(groupId, uin)) {
             cancelDelegateUnmute(group, uin);
-            if (group.mutedUntil.containsKey(uin)) group.mutedUntil.put(uin, 0L);
             return;
         }
-        pending.previouslyAbsent = true;
-    } else {
-        if (pending.attempts >= 3 || (active == null && System.currentTimeMillis() >= pending.muteUntil)) {
+        if (pending.muteUntil != muteUntil) {
+            scheduleUnmuteCheck(group, pending);
+            return;
+        }
+        if (active != null && !active.containsKey(uin)) {
+            // 名单可能晚于禁言事件更新，一次空结果不足以确认已经解禁。
+            if (pending.previouslyAbsent || System.currentTimeMillis() >= muteUntil) {
+                cancelDelegateUnmute(group, uin);
+                if (group.mutedUntil.containsKey(uin)) group.mutedUntil.put(uin, 0L);
+            } else {
+                pending.previouslyAbsent = true;
+                scheduleUnmuteCheck(group, pending);
+            }
+            return;
+        }
+        if (pending.attempts >= 3 || (active == null && System.currentTimeMillis() >= muteUntil)) {
             cancelDelegateUnmute(group, uin);
             group.unmuteRetryAfter.put(uin, System.currentTimeMillis() + unmuteCooldownMs);
             String result = active == null ? "无法读取禁言名单" : "QQ 仍列为禁言";
-            String detail = "自动解禁未确认 群=" + groupId + " 成员=" + uin + " 请求次数=" + pending.attempts + " " + result;
-            try {
-                Object hostMember = getMemberInfo(groupId, myUin);
-                if (hostMember != null) detail += " 宿主群身份=" + hostMember.role;
-            } catch (Exception ignored) { }
+            detail = "自动解禁未确认 群=" + groupId + " 成员=" + uin + " 请求次数=" + pending.attempts + " " + result;
             if (pending.lastError != null) detail += " 接口异常=" + pending.lastError;
-            log(detail);
-            return;
+        } else {
+            pending.previouslyAbsent = false;
+            pending.check = null;
         }
-        pending.previouslyAbsent = false;
-        requestDelegateUnmute(pending);
     }
-    scheduleUnmuteCheck(group, pending);
+    if (detail != null) {
+        String role = getMemberRole(groupId, myUin);
+        if (role != null) detail += " 宿主群身份=" + role;
+        log(detail);
+    } else requestDelegateUnmute(group, pending);
 }
 
-public void startDelegateUnmute(GroupState group, String groupId, String uin, long muteUntil) {
+public PendingUnmute startDelegateUnmute(GroupState group, String groupId, String uin, long muteUntil) {
+    group.muteRevision++;
     group.unmuteRetryAfter.remove(uin);
     PendingUnmute pending = (PendingUnmute) group.pendingUnmutes.get(uin);
-    if (pending != null) {
+    // 明确的新禁言事件可以抢先于尚在查询宿主身份的旧补查。
+    if (pending != null && !pending.checkHostRole) {
         pending.muteUntil = muteUntil;
         pending.previouslyAbsent = false;
-        return;
+        return null;
     }
     pending = new PendingUnmute();
     pending.groupId = groupId;
     pending.userUin = uin;
     pending.muteUntil = muteUntil;
     group.pendingUnmutes.put(uin, pending);
-    requestDelegateUnmute(pending);
-    scheduleUnmuteCheck(group, pending);
+    return pending;
 }
 
 // 只为开启自动解禁的群挂一个补查任务。群聊空闲、未收到禁言回调时也能发现新禁言。
@@ -1433,30 +1617,85 @@ public void watchDelegateMutes(String groupId, GroupState group) {
     if (group.delegateScan != null) return;
     TimerTask scan = new TimerTask() {
         public void run() {
-            synchronized (group) {
-                try {
+            try {
+                long revision;
+                synchronized (group) {
                     if (pluginStopped || group.delegateScan != this) return;
-                    if (isSessionEnabled(groupId) && isEnabled(groupId, "unmutedelegate")) {
-                        refreshMutedMembers(groupId, group, true);
-                    }
-                } catch (Exception e) { log("自动解禁补查异常 群=" + groupId + " " + e); }
-            }
+                    revision = group.muteRevision;
+                }
+                // QQ 在后台时读取名单可能耗时；等待期间群消息和禁言事件仍须能执行。
+                Map active = readMutedMembers(groupId);
+                List requests;
+                synchronized (group) {
+                    if (pluginStopped || group.delegateScan != this || group.muteRevision != revision) return;
+                    if (!isSessionEnabled(groupId) || !isEnabled(groupId, "unmutedelegate")) return;
+                    requests = applyMutedMembers(groupId, group, active, true);
+                }
+                requestDelegateUnmutes(group, requests);
+            } catch (Exception e) { log("自动解禁补查异常 群=" + groupId + " " + e); }
         }
     };
-    synchronized (muteListTimer) {
-        if (pluginStopped) return;
+    if (scheduleModerationTask(group, scan, delegateScanIntervalMs, delegateScanIntervalMs)) {
         group.delegateScan = scan;
-        muteListTimer.schedule(scan, delegateScanIntervalMs, delegateScanIntervalMs);
     }
 }
 
-public void refreshMutedMembers(String groupId, GroupState state, boolean checkDelegates) {
-    if (checkDelegates) watchDelegateMutes(groupId, state);
-    boolean seedAutoban = !state.muteListLoaded && isEnabled(groupId, "autoban");
-    if (!seedAutoban && !checkDelegates) return;
-    Map active = readMutedMembers(groupId);
-    if (active == null || pluginStopped) return;
-    if (seedAutoban) {
+// 调用方持有群锁。注册补查后立即返回，QQ 读取由后台任务完成。
+public void refreshMutedMembers(String groupId, GroupState group, boolean checkDelegates) {
+    if (pluginStopped) return;
+    if (checkDelegates) watchDelegateMutes(groupId, group);
+    if (!checkDelegates && (group.muteListLoaded || !isEnabled(groupId, "autoban"))) return;
+    group.refreshRequested = true;
+    if (checkDelegates) group.refreshDelegates = true;
+    if (group.refreshRunning) return;
+    group.refreshRunning = true;
+    TimerTask job = new TimerTask() {
+        public void run() {
+            try {
+                long revision;
+                boolean delegates;
+                synchronized (group) {
+                    if (pluginStopped || !isSessionEnabled(groupId)) return;
+                    delegates = group.refreshDelegates && isEnabled(groupId, "unmutedelegate");
+                    group.refreshRequested = false;
+                    group.refreshDelegates = false;
+                    if (!delegates && (group.muteListLoaded || !isEnabled(groupId, "autoban"))) return;
+                    revision = group.muteRevision;
+                }
+                Map active = readMutedMembers(groupId);
+                List requests;
+                synchronized (group) {
+                    if (pluginStopped || !isSessionEnabled(groupId)) return;
+                    if (revision != group.muteRevision) {
+                        // 已收到更晚的事件。初始化名单仍缺失时重新取一次，避免覆盖刚更新的成员。
+                        if (active != null && !group.muteListLoaded && isEnabled(groupId, "autoban")) {
+                            group.refreshRequested = true;
+                        }
+                        return;
+                    }
+                    requests = applyMutedMembers(groupId, group, active, delegates && isEnabled(groupId, "unmutedelegate"));
+                }
+                requestDelegateUnmutes(group, requests);
+            } catch (Exception e) {
+                log("读取群禁言状态失败 群=" + groupId + " " + e);
+            } finally {
+                synchronized (group) {
+                    group.refreshRunning = false;
+                    if (group.refreshRequested && !pluginStopped && isSessionEnabled(groupId)) {
+                        refreshMutedMembers(groupId, group, group.refreshDelegates && isEnabled(groupId, "unmutedelegate"));
+                    }
+                }
+            }
+        }
+    };
+    if (!scheduleModerationTask(group, job, 0L, 0L)) group.refreshRunning = false;
+}
+
+public List applyMutedMembers(String groupId, GroupState state, Map active, boolean checkDelegates) {
+    List requests = new ArrayList();
+    if (active == null || pluginStopped) return requests;
+    state.muteRevision++;
+    if (!state.muteListLoaded && isEnabled(groupId, "autoban")) {
         Map known = new HashMap(active);
         known.putAll(state.mutedUntil);  // 名单读取重试时优先采用已收到的事件，包括解禁
         state.mutedUntil = known;
@@ -1472,73 +1711,89 @@ public void refreshMutedMembers(String groupId, GroupState state, boolean checkD
             Long until = (Long) active.get(user);
             if (until == null || state.pendingUnmutes.containsKey(user)) continue;
             Long retryAfter = (Long) state.unmuteRetryAfter.get(user);
-            if (retryAfter != null) {
-                if (now < retryAfter.longValue()) continue;
-                if ("MEMBER".equals(getMemberRole(groupId, myUin))) {
-                    state.unmuteRetryAfter.put(user, now + unmuteCooldownMs);
-                    continue;
-                }
-            }
-            startDelegateUnmute(state, groupId, (String) user, until.longValue());
+            if (retryAfter != null && now < retryAfter.longValue()) continue;
+            PendingUnmute pending = startDelegateUnmute(state, groupId, (String) user, until.longValue());
+            pending.checkHostRole = retryAfter != null;
+            requests.add(pending);
         }
     }
+    return requests;
 }
 
 public void joinGroup(String groupId, String userUin) {
     if (userUin == null || userUin.isEmpty() || "0".equals(userUin)) return;
     GroupState state = getGroupState(groupId);
-    synchronized (state) {
-        try {
+    try {
+        synchronized (state) {
             if (pluginStopped || !isSessionEnabled(groupId)) return;
             cancelDelegateUnmute(state, userUin);
-            state.mutedUntil.remove(userUin);  // 新一次入群重新判断该成员的禁言状态
-            if (isProtected(groupId, userUin, myUin)) return;
-            boolean leaveBan = isEnabled(groupId, "autoban") && containsLine(getBanFile(groupId), userUin);
-            if (leaveBan || (isAllianceGroup(groupId) && isFbanUser(userUin))) {
-                removeGroupMember(groupId, userUin, true);
-            }
-        } catch (Exception e) { log("入群处理失败 群=" + groupId + " 成员=" + userUin + " " + e); }
-    }
+            state.pendingDepartures.remove(userUin);
+            state.mutedUntil.remove(userUin);
+        }
+        removeListedMember(groupId, userUin, true);
+    } catch (Exception e) { log("入群处理失败 群=" + groupId + " 成员=" + userUin + " " + e); }
+}
+
+public void recordMutedDeparture(String groupId, String userUin, Long until) {
+    if (until == null || until.longValue() <= System.currentTimeMillis()) return;
+    addUniqueLine(getBanFile(groupId), userUin);
 }
 
 public void quitGroup(String groupId, String userUin) {
     if (userUin == null || userUin.isEmpty() || "0".equals(userUin)) return;
     GroupState state = getGroupState(groupId);
-    synchronized (state) {
-        try {
+    Object departure = new Object();
+    try {
+        synchronized (state) {
             cancelDelegateUnmute(state, userUin);
-            if (pluginStopped || !isSessionEnabled(groupId) || !isEnabled(groupId, "autoban")) return;
-            Long until = (Long) state.mutedUntil.get(userUin);
-            if (isProtected(groupId, userUin, myUin)) return;
-            if (until == null) {
-                // 部分宿主在退群回调期间仍能查询到禁言，可补上尚未送达的禁言事件。
-                Map current = readMutedMembers(groupId);
-                if (current != null) until = (Long) current.get(userUin);
+            if (pluginStopped || !isSessionEnabled(groupId) || !isEnabled(groupId, "autoban")
+                    || isProtected(groupId, userUin, myUin)) return;
+            Long known = (Long) state.mutedUntil.get(userUin);
+            if (known != null) {
+                recordMutedDeparture(groupId, userUin, known);
+                return;
             }
-            if (until == null || until.longValue() <= System.currentTimeMillis()) return;
-            File bans = getBanFile(groupId);
-            if (!containsLine(bans, userUin)) appendLine(bans, userUin);
-        } catch (Exception e) { log("quitGroupError: " + e); }
+            if (state.pendingDepartures.containsKey(userUin)) return;
+            state.pendingDepartures.put(userUin, departure);
+        }
+        // QQ 可能只在退群回调返回前提供名单。等待时释放群锁，让其他群事件继续处理。
+        Map current = readMutedMembers(groupId);
+        synchronized (state) {
+            if (pluginStopped || state.pendingDepartures.get(userUin) != departure
+                    || !isSessionEnabled(groupId) || !isEnabled(groupId, "autoban")
+                    || isProtected(groupId, userUin, myUin)) return;
+            Long until = (Long) state.mutedUntil.get(userUin);
+            if (until == null && current != null) until = (Long) current.get(userUin);
+            recordMutedDeparture(groupId, userUin, until);
+        }
+    } catch (Exception e) { log("quitGroupError: " + e); }
+    finally {
+        synchronized (state) {
+            if (state.pendingDepartures.get(userUin) == departure) state.pendingDepartures.remove(userUin);
+        }
     }
 }
 
 public void shutUpGroup(String groupId, String userUin, long seconds, String operatorUin) {
     if (userUin == null || userUin.isEmpty() || "0".equals(userUin)) return;
     GroupState state = getGroupState(groupId);
-    synchronized (state) {
-        try {
+    PendingUnmute pending = null;
+    try {
+        synchronized (state) {
             if (pluginStopped || !isSessionEnabled(groupId)) return;
+            state.muteRevision++;
             if (seconds == 0) cancelDelegateUnmute(state, userUin);
             long until = seconds > 0 ? System.currentTimeMillis() + seconds * 1000L : 0L;
             if (isEnabled(groupId, "autoban")) {
-                if (!state.muteListLoaded) refreshMutedMembers(groupId, state, false);
                 state.mutedUntil.put(userUin, until);
+                if (!state.muteListLoaded) refreshMutedMembers(groupId, state, false);
             }
             if (seconds > 0 && isEnabled(groupId, "unmutedelegate") && isDelegate(groupId, userUin)) {
-                startDelegateUnmute(state, groupId, userUin, until);
+                pending = startDelegateUnmute(state, groupId, userUin, until);
             }
-        } catch (Exception e) { log("shutUpGroupError: " + e); }
-    }
+        }
+        if (pending != null) requestDelegateUnmute(state, pending);
+    } catch (Exception e) { log("shutUpGroupError: " + e); }
 }
 
 public void chatInterface(int type, String peerUin, String name) {
@@ -1559,17 +1814,15 @@ public void chatInterface(int type, String peerUin, String name) {
 // ==================== 主入口 ====================
 public void onMsg(Object msg) {
     if (msg == null || msg.type != 2 || msg.msg == null) return;
-    String senderUin = msg.userUin;
-    String groupId = msg.peerUin;
-    if (groupId == null || senderUin == null || senderUin.isEmpty() || "0".equals(senderUin) || "null".equals(senderUin)) return;
+    String senderUin = String.valueOf((Object) msg.userUin);
+    String groupId = String.valueOf((Object) msg.peerUin);
+    if (groupId.isEmpty() || "0".equals(groupId) || "null".equals(groupId)
+            || senderUin.isEmpty() || "0".equals(senderUin) || "null".equals(senderUin)) return;
 
-    GroupState state = getGroupState(groupId);
-    synchronized (state) {
-        if (!pluginStopped) handleGroupMessage(groupId, senderUin, msg);
-    }
+    if (!pluginStopped) handleGroupMessage(groupId, senderUin, msg);
 }
 
-// 调用方持有本群的 GroupState 锁。聊天和本机菜单共用同一套指令和权限检查。
+// 聊天和本机菜单共用同一入口。只有更改群配置或投票状态时才需要群锁。
 public void dispatchGroupCommand(String groupId, String senderUin, String text, List atList, Map atMap, CommandReply reply) {
     CommandArgs args = parseCommand(text, atList, atMap);
     if (!"/on".equals(args.command) && !"/off".equals(args.command) && !isSessionEnabled(groupId)) {
@@ -1583,7 +1836,6 @@ public void dispatchGroupCommand(String groupId, String senderUin, String text, 
     boolean yes = text.equalsIgnoreCase("/yes");
     if (yes || "/vote".equals(args.command)) {
         if (!isEnabled(groupId, "vote")) {
-            clearVote(getGroupState(groupId));
             if (!yes) sendReplyFeedback(groupId, reply, "本群投票已关闭，宿主或代管可用 /toggle vote on 开启");
             return;
         }
@@ -1600,12 +1852,33 @@ public void dispatchGroupCommand(String groupId, String senderUin, String text, 
     if (handler != null) handler.handle(groupId, senderUin, args, reply);
 }
 
+// 有些消息只有 atList。BeanShell 直接访问不存在的字段会中止整条指令。
+public Map readMessageAtMap(Object msg) {
+    Class type = msg.getClass();
+    try {
+        Object labels;
+        try {
+            labels = type.getField("atMap").get(msg);
+        } catch (NoSuchFieldException missingField) {
+            labels = type.getMethod("getAtMap", new Class[0]).invoke(msg, new Object[0]);
+        }
+        if (labels instanceof Map) return (Map) labels;
+    } catch (ReflectiveOperationException unavailable) { }
+    return null;
+}
+
 public void handleGroupMessage(String groupId, String senderUin, Object msg) {
     String trimmed = msg.msg.trim();
     if (trimmed.startsWith("/")) {
         CommandReply reply = new CommandReply();
         reply.messageId = msg.msgId;
-        dispatchGroupCommand(groupId, senderUin, normalizeArguments(trimmed), msg.atList, msg.atMap, reply);
+        List atList = null;
+        Map atMap = null;
+        if (trimmed.indexOf("@") >= 0) {
+            atList = msg.atList;
+            atMap = readMessageAtMap(msg);
+        }
+        dispatchGroupCommand(groupId, senderUin, normalizeArguments(trimmed), atList, atMap, reply);
         return;
     }
 
@@ -1675,6 +1948,31 @@ String[] groupFeatureKeys = {"muteonat", "autoban", "selftitle", "unmutedelegate
 String[] groupFeatureNames = {"艾特禁言", "禁言期间退群拉黑", "自助头衔", "自动解禁代管", "投票功能"};
 String[] groupFeatureHints = {"成员 @ 宿主时自动禁言", "仅在成员个人禁言期间退群时生效", "成员发送「我要头衔…」设置头衔", "代管被禁言时自动尝试解禁", "关闭时会取消本群正在进行的投票"};
 
+// 只在锁内提交配置与任务状态。QQ 的回复可能等待另一条同群回调。
+public String changeSessionEnabled(String groupId, boolean enabled, String operatorUin) {
+    GroupState group = getGroupState(groupId);
+    synchronized (group) {
+        if (pluginStopped) return "插件已卸载";
+        if (isSessionEnabled(groupId) == enabled) {
+            return enabled ? "群管已启用，无需重复开启" : "群管未启用，无需重复禁用";
+        }
+        if (enabled) appendLine(getEnabledFile(), groupId);
+        else removeLine(getEnabledFile(), groupId);
+        if (isSessionEnabled(groupId) != enabled) return "未能保存本群启用状态，请检查插件日志";
+        if (enabled) {
+            refreshMutedMembers(groupId, group, isEnabled(groupId, "unmutedelegate"));
+        } else {
+            clearVote(group);
+            cancelGroupUnmutes(group);
+            group.muteRevision++;
+            group.pendingDepartures.clear();
+            group.mutedUntil.clear();
+            group.muteListLoaded = false;
+        }
+        return (enabled ? "群管已启用" : "群管已禁用") + " 执行人:[atUin=" + operatorUin + "]";
+    }
+}
+
 // ==================== /toggle 特殊处理（因为 atList 可能吃掉 feature 名） ====================
 public void handleToggle(String groupId, String operatorUin, String text, CommandReply reply) {
     if (!isOwnerOrDelegate(groupId, operatorUin)) {
@@ -1701,26 +1999,35 @@ public void handleToggle(String groupId, String operatorUin, String text, Comman
     }
     String nameZh = groupFeatureNames[featureIndex];
     boolean enabled = "on".equals(state);
-    if (!setGroupConfig(groupId, feature, enabled ? "on" : null)) {
-        sendReplyFeedback(groupId, reply, "未能保存本群设置，请检查插件日志");
-        return;
-    }
     GroupState group = getGroupState(groupId);
     String feedback = nameZh + (enabled ? "已开启" : "已关闭");
-    if ("autoban".equals(feature)) {
-        if (enabled) refreshMutedMembers(groupId, group, false);
-        else {
-            group.mutedUntil.clear();
-            group.muteListLoaded = false;
+    synchronized (group) {
+        if (pluginStopped || !isSessionEnabled(groupId)) return;
+        if (!setGroupConfig(groupId, feature, enabled ? "on" : null)) {
+            feedback = "未能保存本群设置，请检查插件日志";
+        } else {
+            if ("autoban".equals(feature)) {
+                if (enabled) refreshMutedMembers(groupId, group, false);
+                else {
+                    group.muteRevision++;
+                    group.pendingDepartures.clear();
+                    group.mutedUntil.clear();
+                    group.muteListLoaded = false;
+                }
+            } else if ("unmutedelegate".equals(feature)) {
+                if (enabled) refreshMutedMembers(groupId, group, true);
+                else {
+                    group.muteRevision++;
+                    cancelGroupUnmutes(group);
+                }
+            } else if ("vote".equals(feature) && !enabled) {
+                if (group.vote != null) feedback += "，当前投票已取消";
+                clearVote(group);
+            }
+            feedback += " 执行人: [atUin=" + operatorUin + "]";
         }
-    } else if ("unmutedelegate".equals(feature)) {
-        if (enabled) refreshMutedMembers(groupId, group, true);
-        else cancelGroupUnmutes(group);
-    } else if ("vote".equals(feature) && !enabled && group.vote != null) {
-        clearVote(group);
-        feedback += "，当前投票已取消";
     }
-    sendReplyFeedback(groupId, reply, feedback + " 执行人: [atUin=" + operatorUin + "]");
+    sendReplyFeedback(groupId, reply, feedback);
 }
 
 // ==================== QFun 本机菜单 ====================
@@ -1818,13 +2125,9 @@ public void loadMenuPage(GroupMenu menu, String action) {
         menuWorker.execute(new Runnable() {
             public void run() {
                 try {
-                    MenuPage page;
-                    GroupState state = getGroupState(menu.groupId);
-                    synchronized (state) {
-                        if (pluginStopped || activeMenu != menu) return;
-                        if (!hasMenuWindow(menu)) { closeGroupMenu(menu); return; }
-                        page = buildMenuPage(menu, action);
-                    }
+                    if (pluginStopped || activeMenu != menu) return;
+                    if (!hasMenuWindow(menu)) { closeGroupMenu(menu); return; }
+                    MenuPage page = buildMenuPage(menu, action);
                     menu.activity.runOnUiThread(new Runnable() {
                         public void run() { showMenuPage(menu, page, action.startsWith("/toggle ")); }
                     });
@@ -2272,14 +2575,14 @@ public void showMenuPage(GroupMenu menu, MenuPage page, boolean switchResult) {
 
 // ==================== 生命周期 ====================
 public void unLoadPlugin() {
-    synchronized (voteTimer) {
+    synchronized (moderationJobs) {
         pluginStopped = true;
-        voteTimer.cancel();
+        for (ModerationJob job : moderationJobs.values()) job.group.waitingModerationJobs.clear();
+        moderationJobs.clear();
+        moderationClock.shutdownNow();
     }
     closeGroupMenu(activeMenu);
     menuWorker.shutdownNow();
-    synchronized (muteListTimer) { muteListTimer.cancel(); }
-    synchronized (unmuteTimer) { unmuteTimer.cancel(); }
     synchronized (groupStates) { groupStates.clear(); }
 }
 
