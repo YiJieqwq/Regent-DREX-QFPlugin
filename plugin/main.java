@@ -325,8 +325,12 @@ String optReasonPart(String reason) {
     return " 理由: " + reason;
 }
 
-public int getGlobalInt(String key, int def) {
-    try { return Integer.parseInt(getGlobalConfig(key, String.valueOf(def))); } catch (Exception e) { return def; }
+public int getGlobalInt(String key, int defaultInt) {
+    try {
+        return Integer.parseInt(getGlobalConfig(key, String.valueOf(defaultInt)));
+    } catch (Exception e) {
+        return defaultInt;
+    }
 }
 
 public int getScanIntervalSeconds(String key) {
@@ -3648,7 +3652,8 @@ public void unLoadPlugin() {
     synchronized (groupStates) { groupStates.clear(); }
 }
 
-{
+// QFun 的 BeanShell 可能复用顶层代码块的作用域。用方法隔离启动时各次配置读取的局部变量。
+void startRegentPlugin() {
     initMessagesConfig();
     addItem("群管菜单", "openGroupMenu");
     addMenuItem("管理此成员", "openMemberMenu", new int[0]);
@@ -3665,6 +3670,8 @@ public void unLoadPlugin() {
         if (unbanOn) sweepDelegateBanList(groupId);
     }
 }
+
+startRegentPlugin();
 
 /*
 *  MIT License

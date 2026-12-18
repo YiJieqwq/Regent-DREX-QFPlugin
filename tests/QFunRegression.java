@@ -407,6 +407,20 @@ public class QFunRegression {
         TimerTask banScan = (TimerTask) interpreter.eval("getGroupState(\"" + group + "\").delegateBanScan");
         check(banScan != null && delegateScan(group) == muteScan && !banned(group, DELEGATE) && banned(group, MEMBER),
                 "enabling local unban leaves the mute watcher and ordinary-member bans intact");
+
+        // QFun's BeanShell can reuse a top-level block's namespace during source().
+        // Restore saved switches before testing any callbacks on the new interpreter.
+        call("unLoadPlugin");
+        start();
+        awaitRefresh(group);
+        muteScan = delegateScan(group);
+        banScan = (TimerTask) interpreter.eval("getGroupState(\"" + group + "\").delegateBanScan");
+        check(muteScan != null && banScan != null, "startup restores both saved delegate scans before chat entry");
+        check(delegateScan(other) == null && interpreter.eval("getGroupState(\"" + other + "\").delegateBanScan") == null,
+                "startup keeps the other group's scans disabled");
+        check((Long) call("getDelegateMuteScanIntervalMs") == 60000L && (Long) call("getDelegateBanScanIntervalMs") == 60000L,
+                "restored scans use integer defaults after reading group switches");
+
         post(group, OWNER, "/toggle unmutedelegate off");
         check(delegateScan(group) == null
                         && banScan == interpreter.eval("getGroupState(\"" + group + "\").delegateBanScan"),
