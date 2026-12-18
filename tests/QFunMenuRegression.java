@@ -11,6 +11,7 @@ import android.widget.TextView;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import org.json.JSONObject;
 import org.junit.*;
 import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
@@ -59,6 +60,7 @@ public class QFunMenuRegression extends QFunRegression {
         host = device;
         source = System.getProperty("plugin.source", "plugin/main.java");
         dataDirectory = temp.newFolder().toPath();
+        Files.copy(Path.of(source).resolveSibling("messages.json"), dataDirectory.resolve("messages.json"));
         super.start();
     }
     @After public void closeHost() throws Exception {
@@ -128,7 +130,7 @@ public class QFunMenuRegression extends QFunRegression {
         pick(d, "/on");
         assertEquals("已启用", text(d, "status"));
         int row = 0;
-        for (String key : List.of("muteonat","autoban","selftitle","unmutedelegate","vote")) {
+        for (String key : List.of("muteonat", "autoban", "selftitle", "unmutedelegate", "unbandelegate", "vote", "voterecall")) {
             Switch sw = (Switch)view(d, key);
             assertFalse(sw.isChecked());
             assertEquals(row, ((android.view.ViewGroup)sw.getParent()).indexOfChild(sw));
@@ -139,6 +141,12 @@ public class QFunMenuRegression extends QFunRegression {
         assertSame(first, view(d, "autoban"));
         assertTrue(checked(d, "autoban"));
         assertFalse((boolean)call("isEnabled", B, "autoban"));
+        for (String key : List.of("unbandelegate", "voterecall")) {
+            pick(d, key);
+            assertTrue(checked(d, key));
+            assertTrue((boolean)call("isEnabled", A, key));
+            assertFalse((boolean)call("isEnabled", B, key));
+        }
         pick(d, "vote");
         // A drag changes Switch.checked even when Android never calls performClick.
         ((Switch)view(d, "selftitle")).setChecked(true);
@@ -171,10 +179,44 @@ public class QFunMenuRegression extends QFunRegression {
         assertEquals(chatReplies, host.replies.size());
         d = home(A);
         assertTrue(checked(d, "autoban"));
+        assertTrue(checked(d, "unbandelegate"));
+        assertTrue(checked(d, "voterecall"));
         pick(d, "disable"); pick(d, "home");
         assertTrue((boolean)call("isSessionEnabled", A));
         pick(d, "disable"); pick(d, "/off");
         assertFalse((boolean)call("isSessionEnabled", A));
+        assertEquals("已停用", text(d, "status"));
+        assertTrue(host.errors.toString(), host.errors.isEmpty());
+    }
+
+    @Test public void openMenusKeepTheirActionsWhenChatCommandsAreRenamed() throws Exception {
+        Dialog d = home(A); pick(d, "/on");
+        Dialog m = member(A, TARGET); pick(m, "duration");
+        Path config = dataDirectory.resolve("messages.json");
+        JSONObject settings = new JSONObject(Files.readString(config));
+        JSONObject commands = settings.getJSONObject("commands");
+        commands.put("on", "/开启").put("off", "/停用").put("toggle", "/切换");
+        commands.put("mute", "/禁言").put("kick", "/mute");
+        Files.writeString(config, settings.toString());
+        post(A, OWNER, "/reload");
+        assertEquals("/禁言", call("cmd", "mute"));
+        assertEquals("/mute", call("cmd", "kick"));
+
+        // This view was built before /mute became the chat command for kicking.
+        pick(m, "/mute " + TARGET + " 10m");
+        effects("mute " + A + " " + TARGET + " 600");
+        assertTrue(text(m, "message").contains(TARGET));
+        // Opening the panel also refreshes a file edit made without another chat command.
+        settings.getJSONObject("features").getJSONObject("voterecall").put("name", "更新同一条投票消息");
+        Thread.sleep(1100); // Configuration reads are polled at most once per second.
+        Files.writeString(config, settings.toString());
+        d = home(A);
+        assertTrue(text(d, "voterecall").contains("更新同一条投票消息"));
+        d = home(B); pick(d, "/on");
+        assertEquals("已启用", text(d, "status"));
+        pick(d, "voterecall");
+        assertTrue((boolean)call("isEnabled", B, "voterecall"));
+        pick(d, "disable"); pick(d, "/off");
         assertEquals("已停用", text(d, "status"));
         assertTrue(host.errors.toString(), host.errors.isEmpty());
     }
@@ -264,7 +306,7 @@ public class QFunMenuRegression extends QFunRegression {
         Dialog d = home(A);
         pick(d, "/on");
         command("/admin add " + DELEGATE);
-        interpreter.set("delegateScanIntervalMs", 80L);
+        call("setGlobalConfig", "delegate_mute_scan_interval", "10");
         pick(d, "unmutedelegate");
         assertTrue(checked(d, "unmutedelegate"));
         view(d, "完成").performClick();
@@ -279,7 +321,7 @@ public class QFunMenuRegression extends QFunRegression {
             }
         };
         host.mutes.put(A, List.of(new Muted(DELEGATE, 120)));
-        assertTrue("mute appeared without a callback, chat remained open", released.await(4, TimeUnit.SECONDS));
+        assertTrue("mute appeared without a callback, chat remained open", released.await(15, TimeUnit.SECONDS));
         effects("mute " + A + " " + DELEGATE + " 0");
     }
 

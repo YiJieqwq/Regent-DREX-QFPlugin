@@ -76,7 +76,7 @@
     },
     "unbandelegate": {
       "name": "自动解黑代管",
-      "hint": "代管在黑名单中时自动移除"
+      "hint": "将代管从插件本群黑名单中移除"
     },
     "vote": {
       "name": "投票功能",
@@ -129,7 +129,7 @@
     "ban.list_item": "{index}. {name}({uin})",
     "ban.list_footer": "使用 {cmd} list rm @用户 或 QQ号 解除拉黑",
     "ban.list_rm_usage": "格式错误: {cmd} list rm @用户 或 QQ号",
-    "ban.list_rm_success": "已解除本群黑名单: {targetName}({target}) 执行人: [atUin={operator}]",
+    "ban.list_rm_success": "已将 {targetName}({target}) 移出插件本群黑名单，执行人 [atUin={operator}]",
     "ban.list_rm_not_found": "{targetName}({target}) 不在本群黑名单中",
     "ban.list_rm_failed": "解除黑名单失败: {error}",
     "admin.owner_only": "权限不足: 仅主人可管理代管",
@@ -230,10 +230,10 @@
     "recall.usage": "格式错误: {cmd} <条数> @用户，或回复一条消息发送 {cmd}",
     "recall.count_range": "条数需在 1~{max} 之间",
     "recall.cache_empty": "缓存中没有 {targetName} 的最近消息（仅记录启用群管后收到的消息）",
-    "recall.done": "已撤回 {ok} 条 {targetName} 的消息（失败 {fail} 条）",
-    "recall.quote_done": "已撤回被回复的消息",
+    "recall.done": "已提交 {ok} 条撤回请求，目标 {targetName}，提交失败 {fail} 条",
+    "recall.quote_done": "已提交引用消息的撤回请求",
     "recall.quote_failed": "撤回被回复的消息失败: {error}",
-    "recall.quote_protected": "无法撤回受保护成员的消息",
+    "recall.quote_protected": "无法撤回该消息，发送者受保护或身份无法确认",
     "recall.failed": "撤回失败: {error}",
     "reload.ok": "配置已重新加载",
     "reload.failed": "配置加载失败，已保留上一份有效配置: {error}",

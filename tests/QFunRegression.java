@@ -4,6 +4,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -18,22 +19,35 @@ public class QFunRegression {
     static final String OWNER = "900001", DELEGATE = "900002", MEMBER = "900003";
     static final String A = "800001", B = "800002";
     static final String TARGET = "910001", REPORTER = "910002", OTHER = "910003";
+    static final AtomicLong messageIds = new AtomicLong(1000);
 
     public static class Msg {
         public int type = 2;
-        public long msgId = 42;
+        public long msgId = messageIds.incrementAndGet(), time = System.currentTimeMillis() / 1000;
+        public Object data;
         public String msg, peerUin, userUin;
         public List<String> atList;
         public Map<String,String> atMap;
     }
     public static class AtListOnlyMsg {
         public int type = 2;
-        public long msgId = 42, peerUin = Long.parseLong(A), userUin = Long.parseLong(DELEGATE);
+        public long msgId, time = System.currentTimeMillis() / 1000;
+        public long peerUin = Long.parseLong(A), userUin = Long.parseLong(DELEGATE);
         public String msg;
         public List<String> atList;
     }
     public static class AtMapGetterMsg extends AtListOnlyMsg {
         public Map<String,String> getAtMap() { return Map.of(TARGET, "小 明"); }
+    }
+    public static class QuoteData {
+        public List<QuoteElement> elements = List.of(new QuoteElement());
+    }
+    public static class QuoteElement {
+        public ReplyElement replyElement = new ReplyElement();
+    }
+    public static class ReplyElement {
+        public long replayMsgId;
+        public Object senderUin, senderUidStr;
     }
     public static class Muted {
         public String user, userName;
@@ -88,6 +102,8 @@ public class QFunRegression {
             if (action != null) action.accept(group, target);
         }
         public void shutUpAll(String group, boolean on) { calls.add("all " + group + " " + on); }
+        public void recallMsg(int type, String group, long id) { calls.add("recall " + type + " " + group + " " + id); }
+        public String getUinFromUid(String uid) { return "uid-member".equals(uid) ? MEMBER : null; }
         public void kickGroup(String group, String target, boolean ban) { calls.add("kick " + group + " " + target + " " + ban); }
         public void setGroupMemberTitle(String group, String target, String title) { calls.add("title " + target); }
         public void sendReplyMsg(String group, long id, String content, int type) {
@@ -123,6 +139,10 @@ public class QFunRegression {
         script = (This) interpreter.eval("this");
     }
     Object call(String name, Object... args) throws Exception { return bsh.Primitive.unwrap(script.invokeMethod(name, args)); }
+    void postLegacy(AtListOnlyMsg msg) throws Exception {
+        msg.msgId = messageIds.incrementAndGet();
+        call("onMsg", msg);
+    }
     void message(String group, String sender, String text, List<String> mentions, Map<String,String> labels) throws Exception {
         Msg m = new Msg();
         m.peerUin = group; m.userUin = sender; m.msg = text; m.atList = mentions; m.atMap = labels;
@@ -191,40 +211,40 @@ public class QFunRegression {
         command("/admin add " + DELEGATE);
         AtListOnlyMsg legacy = new AtListOnlyMsg();
         legacy.msg = "/mute " + TARGET + " 30s";
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects("mute " + A + " " + TARGET + " 30");
         legacy.msg = "/mute @成员 30s";
         legacy.atList = List.of(TARGET);
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects("mute " + A + " " + TARGET + " 30");
         legacy.msg = "/mute @手写 30s @成员";
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects();
         legacy.msg = "/mute @小 明 30s 理由里提到 @值班员";
         legacy.atList = List.of(TARGET, REPORTER);
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects("mute " + A + " " + TARGET + " 30");
         check(last().contains("理由里提到 @值班员"), "mention in reason stays outside the multi-word target");
         legacy.msg = "/mute @小 明\u2005@小 李 45s";
         legacy.atList = List.of(TARGET, OTHER);
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects("mute " + A + " " + TARGET + " 45", "mute " + A + " " + OTHER + " 45");
         legacy.msg = "/mute @小 明 " + OTHER + " 30s";
         legacy.atList = List.of(TARGET);
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects();
         legacy.msg = "/mute @小 明 -- 转述 30s";
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects();
         legacy.msg = "/mute @玩家 912345 30s";
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects();
         legacy.msg = "/mute " + OTHER + " @玩家 912345 30s";
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects();
         legacy.msg = "/mute [atUin=" + TARGET + "] @玩家 30s";
         legacy.atList = List.of(OTHER, REPORTER);
-        call("onMsg", legacy);
+        postLegacy(legacy);
         effects();
         message(A, DELEGATE, "/mute @玩家 912345 30s", List.of(TARGET), Map.of(TARGET, "玩家 912345"));
         effects("mute " + A + " " + TARGET + " 30");
@@ -235,7 +255,7 @@ public class QFunRegression {
         AtMapGetterMsg getter = new AtMapGetterMsg();
         getter.msg = "/mute @小 明 30s";
         getter.atList = List.of(TARGET);
-        call("onMsg", getter);
+        postLegacy(getter);
         effects("mute " + A + " " + TARGET + " 30");
         command("/toggle muteonat on");
         command("/set mutetime 5");
@@ -302,7 +322,7 @@ public class QFunRegression {
                 if (!group.equals(id) || !content.contains("(" + TARGET + ")")) return;
                 firstReply.countDown();
                 try {
-                    if (!resume.await(8, TimeUnit.SECONDS)) throw new AssertionError("batch reply timed out");
+                    if (!resume.await(20, TimeUnit.SECONDS)) throw new AssertionError("batch reply timed out");
                 } catch (InterruptedException e) { throw new AssertionError(e); }
             };
             String targets = TARGET + " " + OTHER;
@@ -360,6 +380,119 @@ public class QFunRegression {
         post(group, OWNER, "/off");
     }
 
+    void checkIndependentDelegateFeatures() throws Exception {
+        String group = "800071", other = "800072", second = "930072";
+        check((Long) call("getDelegateMuteScanIntervalMs") == 60000L
+                        && (Long) call("getDelegateBanScanIntervalMs") == 60000L, "both scans default to 60 seconds");
+        post(group, OWNER, "/on");
+        post(other, OWNER, "/on");
+        Path local = ((java.io.File) call("getBanFile", group)).toPath();
+        Path remote = ((java.io.File) call("getBanFile", other)).toPath();
+        Files.write(local, List.of(DELEGATE, MEMBER, second));
+        Files.write(remote, List.of(DELEGATE, second));
+        call("addFbanUser", DELEGATE, "first alliance reason");
+        call("addFbanUser", second, "second alliance reason");
+        Path alliance = ((java.io.File) call("getFbanFile")).toPath();
+        String originalBans = Files.readString(alliance);
+        call("setGlobalConfig", "unbandelegate_fban", "on"); // An existing v1.8.0 installation may still have this key.
+        post(group, OWNER, "/toggle unmutedelegate on");
+        awaitRefresh(group);
+        TimerTask muteScan = delegateScan(group);
+        call("shutUpGroup", group, DELEGATE, 90L, OWNER);
+        effects("mute " + group + " " + DELEGATE + " 0");
+        call("shutUpGroup", group, DELEGATE, 0L, OWNER);
+        check(banned(group, DELEGATE), "unmute-only group preserves its local ban");
+
+        post(group, OWNER, "/toggle unbandelegate on");
+        TimerTask banScan = (TimerTask) interpreter.eval("getGroupState(\"" + group + "\").delegateBanScan");
+        check(banScan != null && delegateScan(group) == muteScan && !banned(group, DELEGATE) && banned(group, MEMBER),
+                "enabling local unban leaves the mute watcher and ordinary-member bans intact");
+        post(group, OWNER, "/toggle unmutedelegate off");
+        check(delegateScan(group) == null
+                        && banScan == interpreter.eval("getGroupState(\"" + group + "\").delegateBanScan"),
+                "disabling unmute leaves the ban watcher active");
+        call("shutUpGroup", group, DELEGATE, 90L, OWNER);
+        effects();
+        Files.write(local, List.of(DELEGATE, MEMBER, second));
+        banScan.run();
+        check(!banned(group, DELEGATE), "ban watcher clears a local delegate ban without auto-unmute");
+        Files.write(local, List.of(DELEGATE, MEMBER, second));
+        call("joinGroup", group, DELEGATE);
+        check(!banned(group, DELEGATE), "join callback clears a local delegate ban");
+        post(group, OWNER, "/admin add " + second);
+        check(!banned(group, second) && banned(group, MEMBER) && banned(other, second) && banned(other, DELEGATE),
+                "delegate promotion only clears bans in groups with auto-unban enabled");
+        check(originalBans.equals(Files.readString(alliance)), "scans, joins and delegate promotion preserve every alliance ban and reason");
+        post(group, OWNER, "/toggle unmutedelegate on");
+        awaitRefresh(group);
+        muteScan = delegateScan(group);
+        post(group, OWNER, "/toggle unbandelegate off");
+        Files.write(local, List.of(DELEGATE, MEMBER));
+        banScan.run();
+        check(banned(group, DELEGATE) && muteScan != null && delegateScan(group) == muteScan,
+                "disabling unban cancels its pending scan and leaves automatic unmute active");
+        post(group, OWNER, "/admin rm " + second);
+        call("removeFbanUser", DELEGATE);
+        call("removeFbanUser", second);
+        call("setGlobalConfig", "unbandelegate_fban", bsh.Primitive.NULL);
+        post(group, OWNER, "/off");
+        post(other, OWNER, "/off");
+        host.errors.removeIf(line -> line.startsWith("代管黑名单自动解除 群=" + group + " 成员="));
+        effects();
+    }
+
+    void recallQuote(String group, String actor, long original, Object sender, String uid) throws Exception {
+        Msg command = new Msg();
+        command.peerUin = group;
+        command.userUin = actor;
+        command.msg = "/recall";
+        QuoteData data = new QuoteData();
+        ReplyElement quoted = data.elements.get(0).replyElement;
+        quoted.replayMsgId = original;
+        quoted.senderUin = sender;
+        quoted.senderUidStr = uid;
+        command.data = data;
+        call("onMsg", command);
+    }
+
+    void checkReloadAndQuotedRecall() throws Exception {
+        String group = "800073";
+        int replies = host.replies.size();
+        for (String actor : List.of(OWNER, DELEGATE, MEMBER)) post(group, actor, "/reload");
+        check(replies == host.replies.size(), "disabled group ignores reload from every role");
+        post(group, OWNER, "/on");
+        post(group, DELEGATE, "/reload");
+        check(last().contains("权限不足"), "only the host can reload the active group's messages");
+        post(group, OWNER, "/reload");
+        check(last().contains("配置已重新加载"), "enabled host reload receives confirmation");
+        long original = -4300000001L;
+        Msg saved = new Msg();
+        saved.msgId = original;
+        saved.peerUin = group;
+        saved.userUin = TARGET;
+        saved.msg = "普通群消息";
+        call("onMsg", saved);
+        for (Object protectedSender : Arrays.asList(null, "", 0L, Long.parseLong(OWNER), DELEGATE)) {
+            recallQuote(group, DELEGATE, original, protectedSender, null);
+            effects();
+        }
+        recallQuote(group, MEMBER, original, TARGET, null);
+        effects();
+        recallQuote(group, DELEGATE, 0L, MEMBER, null);
+        effects();
+        recallQuote(group, DELEGATE, original, Long.parseLong(TARGET), null);
+        effects("recall 2 " + group + " " + original);
+        post(group, DELEGATE, "/recall 1 " + TARGET);
+        check(last().contains("缓存中没有"), "quoted recall evicts the original message from later batch recalls");
+        effects();
+        recallQuote(group, DELEGATE, original - 1, null, "uid-member");
+        effects("recall 2 " + group + " " + (original - 1));
+        recallQuote(group, OWNER, original - 2, null, null);
+        effects("recall 2 " + group + " " + (original - 2));
+        post(group, OWNER, "/off");
+        host.errors.removeIf(line -> line.startsWith("撤回引用消息 群=" + group + " msg="));
+    }
+
     void awaitRefresh(String groupId) throws Exception {
         Object group = call("getGroupState", groupId);
         String running = "getGroupState(\"" + groupId + "\").refreshRunning";
@@ -383,6 +516,7 @@ public class QFunRegression {
         post(group, OWNER, "/toggle unmutedelegate on");
         awaitRefresh(group);
         call("unLoadPlugin");
+        host.mutes.put(other, List.of(new Muted(OTHER, 120)));
 
         CountDownLatch reading = new CountDownLatch(1), release = new CountDownLatch(1);
         CountDownLatch otherGroup = new CountDownLatch(1);
@@ -399,6 +533,11 @@ public class QFunRegression {
             check(reading.await(4, TimeUnit.SECONDS), "first group is waiting for its initial list");
             boot.get(3, TimeUnit.SECONDS);
             check(otherGroup.await(3, TimeUnit.SECONDS), "a slow initial list leaves other groups running");
+            awaitRefresh(other);
+            host.mutes.remove(other); // QQ has removed the departed member before delivering quitGroup.
+            call("quitGroup", other, OTHER);
+            check(banned(other, OTHER) && delegateScan(other) == null,
+                    "reload seeds active mutes in an autoban-only group without arming an unmute watcher");
             Future<?> callbacks = pool.submit(() -> {
                 call("chatInterface", 2, group, "test");
                 call("shutUpGroup", group, DELEGATE, 90L, OWNER);
@@ -433,6 +572,7 @@ public class QFunRegression {
             release.countDown();
             host.onMuteListRead = null;
             host.mutes.remove(group);
+            host.mutes.remove(other);
             pool.shutdownNow();
             post(group, OWNER, "/off");
             post(other, OWNER, "/off");
@@ -684,7 +824,7 @@ public class QFunRegression {
     }
 
     TimerTask delegateScan(String groupId) throws Exception {
-        return (TimerTask) interpreter.eval("getGroupState(\"" + groupId + "\").delegateScan");
+        return (TimerTask) interpreter.eval("getGroupState(\"" + groupId + "\").delegateMuteScan");
     }
 
     void checkCommandsDuringMuteScan(boolean verifyRetry) throws Exception {
@@ -745,8 +885,8 @@ public class QFunRegression {
         call("chatInterface", 2, open, "group");
 
         // Enter the chat once. Enabling the feature cannot read the list yet.
-        Object interval = interpreter.get("delegateScanIntervalMs");
-        interpreter.set("delegateScanIntervalMs", 80L);
+        String interval = (String) call("getGlobalConfig", "delegate_mute_scan_interval", null);
+        call("setGlobalConfig", "delegate_mute_scan_interval", "10");
         host.muteListUnavailable = true;
         post(open, OWNER, "/toggle unmutedelegate on");
         awaitRefresh(open);
@@ -762,14 +902,14 @@ public class QFunRegression {
         host.mutes.put(open, muted);
         host.mutes.put(other, muted);
         host.muteListUnavailable = false;
-        check(released.await(4, TimeUnit.SECONDS), "real timer finds a newly muted delegate in a silent, open chat without a callback or re-entry");
+        check(released.await(15, TimeUnit.SECONDS), "real timer finds a newly muted delegate in a silent, open chat without a callback or re-entry");
         effects(release);
         check(host.mutes.get(open).size() == 1 && MEMBER.equals(host.mutes.get(open).get(0).user)
                 && host.mutes.get(other).equals(muted), "ordinary members and the other group's mutes stay intact");
         check(!host.muteListReads.contains(other), "no polling in the group without auto-unmute");
         host.onUnmute = null;
 
-        interpreter.set("delegateScanIntervalMs", interval);
+        call("setGlobalConfig", "delegate_mute_scan_interval", interval);
         post(open, OWNER, "/toggle unmutedelegate off");
         int reads = Collections.frequency(host.muteListReads, open);
         first.run();
@@ -853,18 +993,18 @@ public class QFunRegression {
     void checkIndependentTimers(String operation) throws Exception {
         String slow = "800031", fast = "800032";
         boolean vote = operation.equals("vote"), retry = operation.equals("retry");
-        Object interval = interpreter.get("delegateScanIntervalMs");
+        String interval = (String) call("getGlobalConfig", "delegate_mute_scan_interval", null);
         String voteTimeout = (String) call("getGlobalConfig", "vote_timeout", null);
         CountDownLatch entered = new CountDownLatch(1), resume = new CountDownLatch(1), advanced = new CountDownLatch(1);
         Consumer<String> onHostCall = group -> {
             if (slow.equals(group)) {
                 entered.countDown();
-                try { if (!resume.await(8, TimeUnit.SECONDS)) throw new AssertionError("blocked " + operation); }
+                try { if (!resume.await(20, TimeUnit.SECONDS)) throw new AssertionError("blocked " + operation); }
                 catch (InterruptedException e) { throw new AssertionError(e); }
             } else if (fast.equals(group) && entered.getCount() == 0L) advanced.countDown();
         };
         try {
-            interpreter.set("delegateScanIntervalMs", retry ? 600000L : 60L);
+            call("setGlobalConfig", "delegate_mute_scan_interval", retry ? "600" : "10");
             for (String group : List.of(slow, fast)) {
                 post(group, OWNER, "/on");
                 post(group, OWNER, "/toggle " + (vote ? "vote" : "unmutedelegate") + " on");
@@ -878,10 +1018,10 @@ public class QFunRegression {
                 host.onMuteListRead = onHostCall;
                 if (retry) call("shutUpGroup", slow, DELEGATE, 120L, OWNER);
             }
-            check(entered.await(4, TimeUnit.SECONDS), "first group is stalled in its " + operation);
+            check(entered.await(15, TimeUnit.SECONDS), "first group is stalled in its " + operation);
             if (vote) post(fast, OWNER, "/vote mute " + TARGET + " 30s");
             if (retry) call("shutUpGroup", fast, DELEGATE, 120L, OWNER);
-            check(advanced.await(4, TimeUnit.SECONDS), "other group's " + operation + " runs before first group returns");
+            check(advanced.await(15, TimeUnit.SECONDS), "other group's " + operation + " runs before first group returns");
         } finally {
             resume.countDown();
             host.onMuteListRead = null;
@@ -890,7 +1030,7 @@ public class QFunRegression {
                 post(group, OWNER, "/toggle " + (vote ? "vote" : "unmutedelegate") + " off");
                 post(group, OWNER, "/off");
             }
-            interpreter.set("delegateScanIntervalMs", interval);
+            call("setGlobalConfig", "delegate_mute_scan_interval", interval);
             if (vote) call("setGlobalConfig", "vote_timeout", voteTimeout);
         }
         if (retry) effects("mute " + slow + " " + DELEGATE + " 0", "mute " + fast + " " + DELEGATE + " 0");
@@ -925,6 +1065,35 @@ public class QFunRegression {
 
     boolean hasVote(String group) throws Exception {
         return (boolean) interpreter.eval("getGroupState(\"" + group + "\").vote != null");
+    }
+
+    void checkVoteStatusEcho() throws Exception {
+        String group = "800074";
+        post(group, OWNER, "/on");
+        post(group, OWNER, "/toggle vote on");
+        post(group, OWNER, "/toggle voterecall on");
+        BlockingQueue<String> updates = new LinkedBlockingQueue<>();
+        host.beforeSend = (id, content) -> { if (group.equals(id)) updates.add(content); };
+        try {
+            post(group, MEMBER, "/vote mute " + TARGET + " 30s");
+            String first = updates.poll(4, TimeUnit.SECONDS);
+            check(first != null && first.contains("[atUin=" + MEMBER + "]"), "vote announcement sent");
+            post(group, OWNER, first + " 这是我转述的消息");
+            Msg echo = new Msg();
+            echo.peerUin = group;
+            echo.userUin = OWNER;
+            echo.msg = first.replace("[atUin=" + MEMBER + "]", "@小 明\u2005");
+            echo.atList = List.of(MEMBER, MEMBER);
+            echo.atMap = Map.of(MEMBER, "@小 明\u2005");
+            call("onMsg", echo);
+            post(group, REPORTER, "/yes");
+            String update = updates.poll(4, TimeUnit.SECONDS);
+            check(update != null && update.contains("2/3"), "second vote updates the announcement");
+            effects("recall 2 " + group + " " + echo.msgId);
+        } finally {
+            host.beforeSend = null;
+            post(group, OWNER, "/off");
+        }
     }
 
     void checkVoteToggle() throws Exception {
@@ -1202,6 +1371,9 @@ public class QFunRegression {
         try {
             tests.start();
             tests.checkCommands();
+            tests.checkIndependentDelegateFeatures();
+            tests.checkReloadAndQuotedRecall();
+            tests.checkVoteStatusEcho();
             tests.checkMuteHostConcurrency();
             tests.checkBatchAdmission(false);
             tests.checkBatchAdmission(true);
